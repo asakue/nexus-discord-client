@@ -1,5 +1,7 @@
 # Nexus
 
+[![ci](https://github.com/asakue/nexus-discord-client/actions/workflows/ci.yml/badge.svg)](https://github.com/asakue/nexus-discord-client/actions/workflows/ci.yml)
+
 A Discord client written in Rust with a fully data-driven UI: **every colour, radius, spacing, font size and effect is a theme token**, themes are plain TOML files, and they hot-reload while the client is running. The voice path is a real DSP chain (STFT noise suppression, gate, AGC, EQ, limiter) plus RTP/XSalsa20-Poly1305 transport — not a wrapper around a webview.
 
 ```
