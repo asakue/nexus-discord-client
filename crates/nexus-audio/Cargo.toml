@@ -1,0 +1,23 @@
+[package]
+name = "nexus-audio"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[features]
+default = []
+# Real Opus encoding/decoding needs the system libopus. Without this feature the
+# engine still runs its full DSP + transport chain using the PCM test codec.
+opus = ["dep:audiopus"]
+
+[dependencies]
+nexus-core = { path = "../nexus-core" }
+cpal = "0.15"
+rustfft = "6"
+xsalsa20poly1305 = { version = "0.9", features = ["std"] }
+parking_lot = "0.12"
+tokio = { version = "1", features = ["rt", "sync", "time", "net", "macros"] }
+tracing = "0.1"
+serde = { version = "1", features = ["derive"] }
+thiserror = "1"
+audiopus = { version = "0.2", optional = true }

@@ -1,0 +1,246 @@
+//! RTP framing and Discord's XSalsa20-Poly1305 packet encryption.
+
+use crate::{AudioError, Result};
+use xsalsa20poly1305::aead::generic_array::GenericArray;
+use xsalsa20poly1305::aead::{Aead, KeyInit};
+use xsalsa20poly1305::XSalsa20Poly1305;
+
+pub const RTP_HEADER_SIZE: usize = 12;
+pub const PAYLOAD_TYPE: u8 = 0x78;
+
+/// Discord's audio-level RTP header extension (`0xBEDE`).
+pub const EXT_PROFILE: [u8; 2] = [0xBE, 0xDE];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CryptoMode {
+    /// Nonce = 12 byte RTP header + 12 zero bytes.
+    Normal,
+    /// Nonce = 4 byte little-endian counter appended to the packet.
+    Lite,
+    /// Nonce = 24 random bytes appended to the packet.
+    Suffix,
+    /// No encryption (only ever used by local tests).
+    Plain,
+}
+
+/// Parsed RTP header fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RtpHeader {
+    pub has_extension: bool,
+    pub sequence: u16,
+    pub timestamp: u32,
+    pub ssrc: u32,
+    /// Length of the header in bytes, including the extension block.
+    pub header_len: usize,
+}
+
+impl RtpHeader {
+    pub fn parse(packet: &[u8]) -> Option<RtpHeader> {
+        if packet.len() < RTP_HEADER_SIZE {
+            return None;
+        }
+        if packet[0] >> 6 != 2 {
+            return None;
+        }
+        let has_extension = packet[0] & 0x10 != 0;
+        let sequence = u16::from_be_bytes([packet[2], packet[3]]);
+        let timestamp = u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]);
+        let ssrc = u32::from_be_bytes([packet[8], packet[9], packet[10], packet[11]]);
+        let mut header_len = RTP_HEADER_SIZE;
+        if has_extension {
+            if packet.len() < RTP_HEADER_SIZE + 4 {
+                return None;
+            }
+            let words = u16::from_be_bytes([packet[RTP_HEADER_SIZE + 2], packet[RTP_HEADER_SIZE + 3]]) as usize;
+            header_len += 4 + words * 4;
+            if packet.len() < header_len {
+                return None;
+            }
+        }
+        Some(RtpHeader {
+            has_extension,
+            sequence,
+            timestamp,
+            ssrc,
+            header_len,
+        })
+    }
+}
+
+/// Build a 12- or 20-byte RTP header.
+pub fn build_header(seq: u16, timestamp: u32, ssrc: u32, audio_level: Option<u8>) -> Vec<u8> {
+    let mut header = Vec::with_capacity(20);
+    let mut first = 0x80u8; // version 2
+    if audio_level.is_some() {
+        first |= 0x10; // extension bit
+    }
+    header.push(first);
+    header.push(PAYLOAD_TYPE);
+    header.extend_from_slice(&seq.to_be_bytes());
+    header.extend_from_slice(&timestamp.to_be_bytes());
+    header.extend_from_slice(&ssrc.to_be_bytes());
+    if let Some(level) = audio_level {
+        // Profile, then length in 32-bit words.
+        header.extend_from_slice(&EXT_PROFILE);
+        header.extend_from_slice(&1u16.to_be_bytes());
+        // -level as a signed byte in the high octet, then three reserved bytes.
+        let v = (-(level as i8)).min(0) as i8;
+        header.extend_from_slice(&[(v as u8), 0, 0, 0]);
+    }
+    header
+}
+
+pub struct VoiceCrypto {
+    cipher: XSalsa20Poly1305,
+    mode: CryptoMode,
+    /// Rolling counter for `Lite` mode.
+    counter: u32,
+}
+
+impl VoiceCrypto {
+    pub fn new(key: &[u8; 32], mode: CryptoMode) -> Self {
+        VoiceCrypto {
+            cipher: XSalsa20Poly1305::new(GenericArray::from_slice(key)),
+            mode,
+            counter: 0,
+        }
+    }
+
+    pub fn mode(&self) -> CryptoMode {
+        self.mode
+    }
+
+    fn nonce_for_send(&mut self, header: &[u8]) -> ([u8; 24], Option<Vec<u8>>) {
+        let mut nonce = [0u8; 24];
+        match self.mode {
+            CryptoMode::Normal | CryptoMode::Plain => {
+                let n = header.len().min(12);
+                nonce[..n].copy_from_slice(&header[..n]);
+                (nonce, None)
+            }
+            CryptoMode::Lite => {
+                self.counter = self.counter.wrapping_add(1);
+                nonce[..4].copy_from_slice(&self.counter.to_le_bytes());
+                (nonce, Some(self.counter.to_le_bytes().to_vec()))
+            }
+            CryptoMode::Suffix => {
+                let mut rnd = [0u8; 24];
+                for (i, b) in rnd.iter_mut().enumerate() {
+                    *b = (self.counter.wrapping_mul(2_654_435_761).wrapping_add(i as u32) >> 7) as u8;
+                }
+                self.counter = self.counter.wrapping_add(1);
+                (rnd, Some(rnd.to_vec()))
+            }
+        }
+    }
+
+    /// Encrypt one packet payload. Returns `header || ciphertext [|| suffix]`.
+    pub fn encrypt(&mut self, seq: u16, timestamp: u32, ssrc: u32, audio_level: Option<u8>, payload: &[u8]) -> Result<Vec<u8>> {
+        let header = build_header(seq, timestamp, ssrc, audio_level);
+        if self.mode == CryptoMode::Plain {
+            let mut out = header;
+            out.extend_from_slice(payload);
+            return Ok(out);
+        }
+        let (nonce, suffix) = self.nonce_for_send(&header);
+        let mut ciphertext = self
+            .cipher
+            .encrypt(GenericArray::from_slice(&nonce), payload)
+            .map_err(|_| AudioError::Crypto("encrypt failed".into()))?;
+        if let Some(suffix) = suffix {
+            ciphertext.extend_from_slice(&suffix);
+        }
+        let mut out = header;
+        out.extend_from_slice(&ciphertext);
+        Ok(out)
+    }
+
+    /// Decrypt a whole received RTP packet, returning the codec payload.
+    pub fn decrypt(&self, packet: &[u8]) -> Result<Vec<u8>> {
+        let header = RtpHeader::parse(packet)
+            .ok_or_else(|| AudioError::Crypto("malformed rtp packet".into()))?;
+        if self.mode == CryptoMode::Plain {
+            return Ok(packet[header.header_len..].to_vec());
+        }
+        let body = &packet[header.header_len..];
+        let mut nonce = [0u8; 24];
+        let ciphertext: &[u8] = match self.mode {
+            CryptoMode::Normal | CryptoMode::Plain => {
+                nonce[..12].copy_from_slice(&packet[..12]);
+                body
+            }
+            CryptoMode::Lite => {
+                if body.len() < 4 {
+                    return Err(AudioError::Crypto("truncated lite packet".into()));
+                }
+                let (ct, suffix) = body.split_at(body.len() - 4);
+                nonce[..4].copy_from_slice(suffix);
+                ct
+            }
+            CryptoMode::Suffix => {
+                if body.len() < 24 {
+                    return Err(AudioError::Crypto("truncated suffix packet".into()));
+                }
+                let (ct, suffix) = body.split_at(body.len() - 24);
+                nonce.copy_from_slice(suffix);
+                ct
+            }
+        };
+        self.cipher
+            .decrypt(GenericArray::from_slice(&nonce), ciphertext)
+            .map_err(|_| AudioError::Crypto("decrypt failed".into()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn roundtrip(mode: CryptoMode) {
+        let key = [7u8; 32];
+        let mut sender = VoiceCrypto::new(&key, mode);
+        let receiver = VoiceCrypto::new(&key, mode);
+        let payload = b"opus-packet-bytes".to_vec();
+        for seq in 0..5u16 {
+            let packet = sender
+                .encrypt(seq, 960 * seq as u32, 0x1122_3344, Some(12), &payload)
+                .unwrap();
+            let header = RtpHeader::parse(&packet).expect("valid header");
+            assert_eq!(header.sequence, seq);
+            assert_eq!(header.ssrc, 0x1122_3344);
+            let out = receiver.decrypt(&packet).unwrap();
+            assert_eq!(out, payload, "mode {mode:?} must roundtrip");
+        }
+    }
+
+    #[test]
+    fn crypto_roundtrips_all_modes() {
+        roundtrip(CryptoMode::Normal);
+        roundtrip(CryptoMode::Lite);
+        roundtrip(CryptoMode::Suffix);
+        roundtrip(CryptoMode::Plain);
+    }
+
+    #[test]
+    fn header_has_expected_shape() {
+        let h = build_header(1, 2, 3, None);
+        assert_eq!(h.len(), 12);
+        assert_eq!(h[0], 0x80);
+        assert_eq!(h[1], PAYLOAD_TYPE);
+        let h = build_header(1, 2, 3, Some(10));
+        assert_eq!(h.len(), 20);
+        assert_eq!(h[0] & 0x10, 0x10);
+        assert_eq!(&h[12..14], &EXT_PROFILE);
+    }
+
+    #[test]
+    fn tampered_packet_fails() {
+        let key = [1u8; 32];
+        let mut sender = VoiceCrypto::new(&key, CryptoMode::Normal);
+        let receiver = VoiceCrypto::new(&key, CryptoMode::Normal);
+        let mut packet = sender.encrypt(1, 960, 42, None, b"hello voice").unwrap();
+        let last = packet.len() - 1;
+        packet[last] ^= 0xFF;
+        assert!(receiver.decrypt(&packet).is_err(), "poly1305 tag must fail");
+    }
+}

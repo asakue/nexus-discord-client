@@ -1,0 +1,56 @@
+# Ultraviolet — example user theme.
+# Copy this file into your theme folder and it appears in the picker:
+#   Windows  %APPDATA%\Nexus\themes
+#   Linux    ~/.config/Nexus/themes
+# Edit and save while the client runs: it reloads within two seconds.
+
+name = "Ultraviolet"
+author = "you"
+dark = true
+
+[palette]
+bg = "#0b0614"
+bg_panel = "#120a1f"
+bg_elevated = "#1c1030"
+bg_input = "#160c26"
+hover = "#2a1745"
+active = "#3a2060"
+border = "#311b52"
+text = "#f2e9ff"
+text_muted = "#9d8ab8"
+text_faint = "#6b5c85"
+accent = "#b26bff"
+accent_hover = "#c98bff"
+on_accent = "#12061f"
+success = "#5cf2b0"
+warning = "#ffd166"
+danger = "#ff4d8d"
+link = "#8ad4ff"
+mention_bg = "#3d2168"
+selection = "#452a75"
+shadow = "#050208"
+
+[metrics]
+radius = 14.0
+radius_small = 8.0
+border_width = 1.0
+spacing = 9.0
+padding = 11.0
+row_height = 28.0
+font_body = 15.0
+font_small = 12.0
+font_heading = 18.0
+font_title = 24.0
+avatar = 38.0
+rail_width = 76.0
+sidebar_width = 244.0
+member_width = 210.0
+message_gap = 11.0
+
+[effects]
+shadows = true
+animations = true
+glow = true
+transparency = 0.1
+gradient = true
+text_contrast = 1.05

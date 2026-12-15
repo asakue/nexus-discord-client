@@ -1,0 +1,100 @@
+//! The contract between the UI and the networking worker thread.
+
+use nexus_core::models::{Channel, Event, Guild, Message, User};
+use nexus_core::voice::VoiceSession;
+use nexus_core::Id;
+
+/// UI -> network.
+#[derive(Debug, Clone)]
+pub enum UiCommand {
+    /// Sign in with an existing session token.
+    Login {
+        token: String,
+    },
+    /// Sign in with email/username + password.
+    LoginPassword {
+        login: String,
+        password: String,
+    },
+    /// Answer a two-factor challenge (6-digit TOTP or a backup code).
+    LoginMfa {
+        code: String,
+    },
+    /// Start the QR (remote auth) flow: the phone approves the session.
+    LoginQr,
+    LoginQrCancel,
+    /// Open Discord's login page in a local browser and collect the token from it.
+    LoginBrowser,
+    Logout,
+    FetchChannels {
+        guild: Id,
+    },
+    FetchDms,
+    FetchMessages {
+        channel: Id,
+        before: Option<Id>,
+    },
+    SendMessage {
+        channel: Id,
+        content: String,
+        reply: Option<Id>,
+    },
+    Typing {
+        channel: Id,
+    },
+    JoinVoice {
+        guild: Id,
+        channel: Id,
+    },
+    LeaveVoice {
+        guild: Id,
+    },
+    SetStatus {
+        status: String,
+        activity: Option<String>,
+    },
+    SetSelfMute {
+        guild: Id,
+        mute: bool,
+        deaf: bool,
+    },
+}
+
+/// An intermediate step Discord asks for while signing in.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LoginChallenge {
+    /// Two-factor is required; the code input should be shown.
+    Mfa { methods: Vec<String> },
+    /// Discord wants a human to solve a captcha. We cannot do that for you.
+    Captcha { service: String, message: String },
+    /// QR code ready to scan (`url`), plus the fingerprint Discord assigned.
+    Qr { url: String },
+    /// The phone scanned the code.
+    QrScanned { user: String },
+}
+
+/// Network -> UI.
+#[derive(Debug)]
+pub enum UiEvent {
+    LoggedIn {
+        user: User,
+        token: String,
+    },
+    LoginFailed(String),
+    LoginChallenge(LoginChallenge),
+    Guilds(Vec<Guild>),
+    GuildChannels { guild: Id, channels: Vec<Channel> },
+    Dms(Vec<Channel>),
+    Messages {
+        channel: Id,
+        messages: Vec<Message>,
+        /// Older messages fetched for infinite scroll.
+        prepend: bool,
+    },
+    MessageSent(Message),
+    Gateway(Event),
+    VoiceReady(Box<VoiceSession>),
+    VoiceFailed(String),
+    /// Informational line for the status bar.
+    Notice(String),
+}

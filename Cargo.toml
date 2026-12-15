@@ -1,0 +1,35 @@
+[package]
+name = "nexus"
+version = "0.1.0"
+edition = "2021"
+description = "Nexus — a fully themeable Discord client written in Rust"
+license = "MIT"
+
+[[bin]]
+name = "nexus"
+path = "src/main.rs"
+
+[workspace]
+members = ["crates/nexus-core", "crates/nexus-audio", "crates/nexus-ui"]
+resolver = "2"
+
+[dependencies]
+nexus-core = { path = "crates/nexus-core" }
+nexus-audio = { path = "crates/nexus-audio" }
+nexus-ui = { path = "crates/nexus-ui" }
+eframe = "0.38.0"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive", "env"] }
+
+# Debug builds keep line tables only: the full PDB is 400 MB and the disk is
+# nearly full, which made the linker fail with LNK1318.
+[profile.dev]
+debug = 1
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
