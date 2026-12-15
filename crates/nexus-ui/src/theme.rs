@@ -883,10 +883,10 @@ pub fn builtin_themes() -> Vec<Theme> {
     t.effects.glow = true;
     out.push(t);
 
+    // Invariant: every theme in memory is normalised, so
+    // `from_toml(to_toml(t)) == t` holds for anything we hand out.
     for theme in &mut out {
-        if theme.name != "Discord Dark" && theme.name != "Discord Light" {
-            theme.normalise();
-        }
+        theme.normalise();
     }
 
     // Every theme ships Discord's layout; themes differ in colour, and the
@@ -1171,6 +1171,17 @@ mod tests {
             assert_eq!(back.palette, theme.palette, "{} palette", theme.name);
             assert_eq!(back.metrics, theme.metrics, "{} metrics", theme.name);
             assert_eq!(back.effects, theme.effects, "{} effects", theme.name);
+        }
+    }
+
+    #[test]
+    fn normalise_is_idempotent() {
+        for theme in builtin_themes() {
+            let mut once = theme.clone();
+            once.normalise();
+            let mut twice = once.clone();
+            twice.normalise();
+            assert_eq!(once.palette, twice.palette, "{} stays stable", theme.name);
         }
     }
 
