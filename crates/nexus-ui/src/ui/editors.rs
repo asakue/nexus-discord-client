@@ -96,7 +96,7 @@ fn row(
 pub fn switch(ui: &mut Ui, theme: &Theme, value: &mut bool) -> bool {
     let desired = Vec2::new(40.0, 24.0);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
-    let t = ui.ctx().animate_bool(ui.id().with("switch"), *value);
+    let t = ui.ctx().animate_bool(ui.scope_id().with("switch"), *value);
     let track = if *value {
         theme.palette.accent.0
     } else {
@@ -105,11 +105,8 @@ pub fn switch(ui: &mut Ui, theme: &Theme, value: &mut bool) -> bool {
     ui.painter()
         .rect_filled(rect, CornerRadius::same(12), track);
     let knob_x = rect.min.x + 12.0 + (rect.width() - 24.0) * t;
-    ui.painter().circle_filled(
-        Pos2::new(knob_x, rect.center().y),
-        9.0,
-        Color32::WHITE,
-    );
+    ui.painter()
+        .circle_filled(Pos2::new(knob_x, rect.center().y), 9.0, Color32::WHITE);
     let clicked = response.clicked();
     if clicked {
         *value = !*value;
@@ -269,8 +266,7 @@ pub fn input(ui: &mut Ui, theme: &Theme, text: &mut String, hint: &str) -> egui:
 pub fn theme_preview(ui: &mut Ui, theme: &Theme, size: Vec2, selected: bool) -> bool {
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let r6 = theme.radius(6.0);
-    ui.painter()
-        .rect_filled(rect, r6, theme.palette.bg_chat.0);
+    ui.painter().rect_filled(rect, r6, theme.palette.bg_chat.0);
 
     // Rail.
     let rail_w = 12.0f32.max(size.x * 0.09);
@@ -293,10 +289,7 @@ pub fn theme_preview(ui: &mut Ui, theme: &Theme, size: Vec2, selected: bool) -> 
 
     // Sidebar with a header and three rows, the selected one filled.
     let side_w = (size.x * 0.27).max(30.0);
-    let side = Rect::from_min_size(
-        Pos2::new(rail.max.x, rect.min.y),
-        Vec2::new(side_w, size.y),
-    );
+    let side = Rect::from_min_size(Pos2::new(rail.max.x, rect.min.y), Vec2::new(side_w, size.y));
     ui.painter()
         .rect_filled(side, CornerRadius::ZERO, theme.palette.bg_sidebar.0);
     ui.painter().rect_filled(
@@ -314,7 +307,8 @@ pub fn theme_preview(ui: &mut Ui, theme: &Theme, size: Vec2, selected: bool) -> 
             Vec2::new(side_w - 8.0, 12.0),
         );
         if i == 0 {
-            ui.painter().rect_filled(row, CornerRadius::same(3), theme.palette.active.0);
+            ui.painter()
+                .rect_filled(row, CornerRadius::same(3), theme.palette.active.0);
         }
         ui.painter().rect_filled(
             Rect::from_min_size(
@@ -379,11 +373,8 @@ pub fn theme_preview(ui: &mut Ui, theme: &Theme, size: Vec2, selected: bool) -> 
         Pos2::new(chat.min.x + 8.0, chat.max.y - 18.0),
         Vec2::new((chat.width() - 16.0).max(8.0), 12.0),
     );
-    ui.painter().rect_filled(
-        composer,
-        CornerRadius::same(4),
-        theme.palette.bg_composer.0,
-    );
+    ui.painter()
+        .rect_filled(composer, CornerRadius::same(4), theme.palette.bg_composer.0);
 
     // Member strip.
     let members = Rect::from_min_max(Pos2::new(chat.max.x, rect.min.y), rect.max);

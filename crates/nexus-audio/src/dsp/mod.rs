@@ -207,7 +207,8 @@ impl VoiceProcessor {
     /// Process one mono frame in place at the processor's sample rate.
     pub fn process(&mut self, frame: &mut [f32]) -> FrameStats {
         let input_peak = frame.iter().fold(0f32, |a, s| a.max(s.abs()));
-        let input_rms = (frame.iter().map(|s| s * s).sum::<f32>() / frame.len().max(1) as f32).sqrt();
+        let input_rms =
+            (frame.iter().map(|s| s * s).sum::<f32>() / frame.len().max(1) as f32).sqrt();
 
         let trim = 10f32.powf(self.config.input_gain_db / 20.0);
         if (trim - 1.0).abs() > 1e-6 {
@@ -331,6 +332,9 @@ mod tests {
     fn eq_response_is_sane() {
         let p = VoiceProcessor::new(48_000, DspConfig::default());
         assert!(p.eq_response_db(60.0) < -3.0, "high pass should cut 60 Hz");
-        assert!(p.eq_response_db(1_800.0) > 0.5, "mid band is boosted by default");
+        assert!(
+            p.eq_response_db(1_800.0) > 0.5,
+            "mid band is boosted by default"
+        );
     }
 }

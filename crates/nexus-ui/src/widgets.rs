@@ -108,11 +108,7 @@ pub fn level_meter(ui: &mut Ui, width: f32, level_db: f32, peak: f32, theme: &Th
     let height = 8.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(
-        rect,
-        egui::CornerRadius::same(4),
-        theme.palette.bg_input.0,
-    );
+    painter.rect_filled(rect, egui::CornerRadius::same(4), theme.palette.bg_input.0);
     let norm = |db: f32| ((db.clamp(-60.0, 0.0) + 60.0) / 60.0).clamp(0.0, 1.0);
     let filled = rect.width() * norm(level_db);
     if filled > 0.5 {
@@ -147,10 +143,7 @@ pub fn history_bars(ui: &mut Ui, values: &[f32], size: Vec2, theme: &Theme) {
         let x = rect.left() + i as f32 * step;
         let color = theme.palette.accent.lerp(theme.palette.success, norm);
         painter.rect_filled(
-            egui::Rect::from_min_size(
-                egui::pos2(x, rect.bottom() - h),
-                Vec2::new(step * 0.7, h),
-            ),
+            egui::Rect::from_min_size(egui::pos2(x, rect.bottom() - h), Vec2::new(step * 0.7, h)),
             egui::CornerRadius::same(1),
             color,
         );
@@ -170,12 +163,7 @@ pub fn swatches(ui: &mut Ui, colors: &[Color32], size: f32) {
 }
 
 /// Draw the live EQ magnitude response.
-pub fn eq_curve(
-    ui: &mut Ui,
-    processor: &nexus_audio::VoiceProcessor,
-    theme: &Theme,
-    height: f32,
-) {
+pub fn eq_curve(ui: &mut Ui, processor: &nexus_audio::VoiceProcessor, theme: &Theme, height: f32) {
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let painter = ui.painter();
@@ -198,7 +186,10 @@ pub fn eq_curve(
 
     // 0 dB line
     painter.line_segment(
-        [egui::pos2(rect.left(), to_y(0.0)), egui::pos2(rect.right(), to_y(0.0))],
+        [
+            egui::pos2(rect.left(), to_y(0.0)),
+            egui::pos2(rect.right(), to_y(0.0)),
+        ],
         Stroke::new(1.0, theme.palette.border.alpha(0.6)),
     );
     // octave grid
@@ -217,7 +208,10 @@ pub fn eq_curve(
             egui::pos2(to_x(f), to_y(processor.eq_response_db(f)))
         })
         .collect();
-    painter.add(egui::Shape::line(points, Stroke::new(2.0, theme.palette.accent.0)));
+    painter.add(egui::Shape::line(
+        points,
+        Stroke::new(2.0, theme.palette.accent.0),
+    ));
     painter.text(
         rect.left_top() + Vec2::new(6.0, 4.0),
         Align2::LEFT_TOP,

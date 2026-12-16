@@ -68,14 +68,14 @@ impl<'de> Deserialize<'de> for Id {
         // Discord sends ids as strings, but some endpoints use numbers.
         let v = serde_json::Value::deserialize(d)?;
         match v {
-            serde_json::Value::String(s) => s.parse::<u64>().map(Id).map_err(serde::de::Error::custom),
+            serde_json::Value::String(s) => {
+                s.parse::<u64>().map(Id).map_err(serde::de::Error::custom)
+            }
             serde_json::Value::Number(n) => n
                 .as_u64()
                 .map(Id)
                 .ok_or_else(|| serde::de::Error::custom("bad snowflake number")),
-            other => Err(serde::de::Error::custom(format!(
-                "bad snowflake: {other}"
-            ))),
+            other => Err(serde::de::Error::custom(format!("bad snowflake: {other}"))),
         }
     }
 }

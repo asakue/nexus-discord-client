@@ -54,7 +54,12 @@ fn browser_candidates() -> Vec<PathBuf> {
     }
     #[cfg(not(target_os = "windows"))]
     {
-        for exe in ["google-chrome", "chromium", "microsoft-edge", "brave-browser"] {
+        for exe in [
+            "google-chrome",
+            "chromium",
+            "microsoft-edge",
+            "brave-browser",
+        ] {
             out.push(PathBuf::from(exe));
         }
     }
@@ -204,7 +209,7 @@ impl BrowserSession {
             }
 
             // Every fifth tick widen the search to every local debug port.
-            let ports = if tick % 5 == 0 {
+            let ports = if tick.is_multiple_of(5) {
                 self.scan_ports()
             } else {
                 self.known_ports()
@@ -275,8 +280,7 @@ return JSON.stringify({t:null})})()"#,
                     "awaitPromise": true,
                 }
             })
-            .to_string()
-            .into(),
+            .to_string(),
         ))
         .await
         .map_err(|e| Error::Ws(e.to_string()))?;
@@ -335,7 +339,7 @@ fn ureq_get_timeout(url: &str, timeout_ms: u64) -> Option<String> {
     stream.set_read_timeout(Some(budget)).ok()?;
     stream.set_write_timeout(Some(budget)).ok()?;
 
-    let eol = format!("{}{}", (13 as u8) as char, (10 as u8) as char);
+    let eol = format!("{}{}", 13_u8 as char, 10_u8 as char);
     let request = format!(
         "GET /{path} HTTP/1.1{eol}Host: {host}{eol}Accept: application/json{eol}Connection: close{eol}{eol}"
     );
@@ -366,10 +370,7 @@ fn ureq_get_timeout(url: &str, timeout_ms: u64) -> Option<String> {
 
 /// Ask one CDP port for the websocket url of its Discord tab.
 fn cdp_target(port: u16, timeout_ms: u64) -> Option<String> {
-    let body = ureq_get_timeout(
-        &format!("http://127.0.0.1:{port}/json/list"),
-        timeout_ms,
-    )?;
+    let body = ureq_get_timeout(&format!("http://127.0.0.1:{port}/json/list"), timeout_ms)?;
     let targets: Value = serde_json::from_str(&body).ok()?;
     targets
         .as_array()?

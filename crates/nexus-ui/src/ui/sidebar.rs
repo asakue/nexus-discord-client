@@ -5,8 +5,7 @@ use crate::chat;
 use crate::theme::Theme;
 use crate::ui::{icons, Icon, Status};
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui,
-    Vec2,
+    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2,
 };
 use nexus_core::models::{Channel, ChannelKind, Guild, User};
 use nexus_core::Id;
@@ -59,16 +58,9 @@ fn guild_header(ui: &mut Ui, theme: &Theme, title: &str) -> egui::Response {
     response
 }
 
-fn category_header(
-    ui: &mut Ui,
-    theme: &Theme,
-    name: &str,
-    open: bool,
-) -> (egui::Response, bool) {
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), 24.0),
-        Sense::click(),
-    );
+fn category_header(ui: &mut Ui, theme: &Theme, name: &str, open: bool) -> (egui::Response, bool) {
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
     let painter = ui.painter();
     let color = if response.hovered() {
         theme.text_strong()
@@ -170,10 +162,8 @@ fn dm_row(
     me: Option<&User>,
 ) -> (egui::Response, bool) {
     let m = &theme.metrics;
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), 42.0),
-        Sense::click(),
-    );
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 42.0), Sense::click());
     let row = Rect::from_min_max(
         Pos2::new(rect.min.x + 8.0, rect.min.y + 1.0),
         Pos2::new(rect.max.x - 8.0, rect.max.y - 1.0),
@@ -242,10 +232,8 @@ fn dm_row(
 
 /// A flat navigation row used for "Friends".
 fn nav_row(ui: &mut Ui, theme: &Theme, label: &str, icon: Icon, selected: bool) -> bool {
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), 32.0),
-        Sense::click(),
-    );
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
     let row = Rect::from_min_max(
         Pos2::new(rect.min.x + 8.0, rect.min.y + 1.0),
         Pos2::new(rect.max.x - 8.0, rect.max.y - 1.0),
@@ -281,6 +269,7 @@ fn nav_row(ui: &mut Ui, theme: &Theme, label: &str, icon: Icon, selected: bool) 
 }
 
 /// Draw the sidebar for the current tab.
+#[allow(clippy::too_many_arguments)]
 pub fn sidebar(
     ui: &mut Ui,
     theme: &Theme,
@@ -319,10 +308,8 @@ pub fn sidebar(
                     }
 
                     ui.add_space(12.0);
-                    let (label_rect, _) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), 20.0),
-                        Sense::hover(),
-                    );
+                    let (label_rect, _) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::hover());
                     ui.painter().text(
                         Pos2::new(label_rect.min.x + 16.0, label_rect.center().y),
                         Align2::LEFT_CENTER,
@@ -334,7 +321,7 @@ pub fn sidebar(
                         Pos2::new(label_rect.max.x - 22.0, label_rect.center().y),
                         Vec2::splat(20.0),
                     );
-                    let plus = ui.interact(plus_rect, egui::Id::new("dm-plus"), Sense::click());
+                    let plus = ui.interact(plus_rect, egui::Id::unique("dm-plus"), Sense::click());
                     icons::draw(
                         ui.painter(),
                         plus_rect.shrink(4.0),
@@ -417,7 +404,7 @@ pub fn sidebar(
                                 if clicked {
                                     action.select_channel = Some(channel.id);
                                 }
-                                resp.on_hover_text(&channel.label());
+                                resp.on_hover_text(channel.label());
                             }
                             ChannelKind::Voice | ChannelKind::Stage => {
                                 if channel
@@ -479,10 +466,7 @@ pub fn sidebar(
                                             Color32::WHITE,
                                         );
                                         painter.circle_filled(
-                                            Pos2::new(
-                                                avatar_center.x + 8.0,
-                                                avatar_center.y + 8.0,
-                                            ),
+                                            Pos2::new(avatar_center.x + 8.0, avatar_center.y + 8.0),
                                             4.0,
                                             status.color(theme),
                                         );
@@ -501,10 +485,8 @@ pub fn sidebar(
                     }
 
                     ui.add_space(10.0);
-                    let (rect, response) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), 32.0),
-                        Sense::click(),
-                    );
+                    let (rect, response) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
                     let row = Rect::from_min_max(
                         Pos2::new(rect.min.x + 8.0, rect.min.y + 1.0),
                         Pos2::new(rect.max.x - 8.0, rect.max.y - 1.0),

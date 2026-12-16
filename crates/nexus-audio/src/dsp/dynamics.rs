@@ -87,7 +87,8 @@ impl NoiseGate {
             return;
         }
         let open_threshold = 10f32.powf(self.params.threshold_db / 20.0);
-        let close_threshold = 10f32.powf((self.params.threshold_db - self.params.hysteresis_db) / 20.0);
+        let close_threshold =
+            10f32.powf((self.params.threshold_db - self.params.hysteresis_db) / 20.0);
         let hold_samples = self.params.hold_ms * self.sample_rate / 1000.0;
         let closed_gain = 10f32.powf(self.params.closed_attenuation_db.clamp(-200.0, 0.0) / 20.0);
         let target_open = 1.0f32;

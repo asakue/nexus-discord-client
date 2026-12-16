@@ -28,7 +28,10 @@ pub enum LoginOutcome {
     /// We have a session token.
     Token { token: String, mfa: bool },
     /// A second factor is required; pass `ticket` to `mfa_totp`/`mfa_backup`.
-    Mfa { ticket: String, methods: Vec<String> },
+    Mfa {
+        ticket: String,
+        methods: Vec<String>,
+    },
     /// Discord wants a CAPTCHA solved by a person before it will look at the
     /// password at all.
     Captcha(CaptchaChallenge),
@@ -198,9 +201,8 @@ impl AuthClient {
             .send()
             .await?;
         let body: Value = response.json().await.unwrap_or(Value::Null);
-        let fp = str_field(&body, "fingerprint").ok_or_else(|| {
-            Error::Other("Discord did not return an auth fingerprint".into())
-        })?;
+        let fp = str_field(&body, "fingerprint")
+            .ok_or_else(|| Error::Other("Discord did not return an auth fingerprint".into()))?;
         debug!("obtained auth fingerprint");
         self.fingerprint = Some(fp.clone());
         Ok(fp)
@@ -216,17 +218,20 @@ impl AuthClient {
                  discord/1.0.9180 Chrome/128.0.6613.186 Electron/32.2.7 Safari/537.36",
             ),
         );
-        headers.insert(reqwest::header::ORIGIN, HeaderValue::from_static("https://discord.com"));
-        headers.insert(reqwest::header::REFERER, HeaderValue::from_static("https://discord.com/login"));
+        headers.insert(
+            reqwest::header::ORIGIN,
+            HeaderValue::from_static("https://discord.com"),
+        );
+        headers.insert(
+            reqwest::header::REFERER,
+            HeaderValue::from_static("https://discord.com/login"),
+        );
         headers.insert(
             "X-Super-Properties",
             HeaderValue::from_str(&crate::rest::super_properties())
                 .map_err(|e| Error::Other(e.to_string()))?,
         );
-        headers.insert(
-            "X-Discord-Locale",
-            HeaderValue::from_static("en-US"),
-        );
+        headers.insert("X-Discord-Locale", HeaderValue::from_static("en-US"));
         Ok(headers)
     }
 
@@ -416,9 +421,12 @@ impl QrSession {
         let encoded = base64::engine::general_purpose::STANDARD.encode(der.as_bytes());
 
         // Wait for `hello`, then identify our key.
-        let hello = tokio::time::timeout(Duration::from_secs(15), read_until_hello(&mut write, &mut read))
-            .await
-            .map_err(|_| Error::Timeout("remote auth hello"))??;
+        let hello = tokio::time::timeout(
+            Duration::from_secs(15),
+            read_until_hello(&mut write, &mut read),
+        )
+        .await
+        .map_err(|_| Error::Timeout("remote auth hello"))??;
 
         let mut session = QrSession {
             write,
@@ -442,7 +450,7 @@ impl QrSession {
         use futures_util::SinkExt;
         self.write
             .send(tokio_tungstenite::tungstenite::Message::Text(
-                payload.to_string().into(),
+                payload.to_string(),
             ))
             .await
             .map_err(|e| Error::Ws(e.to_string()))
@@ -479,7 +487,8 @@ impl QrSession {
                     debug!("no finish op yet, trying the legacy ticket exchange");
                     match self.auth.finish_remote_auth(&ticket).await {
                         Ok(encrypted) => {
-                            let token = String::from_utf8_lossy(&self.decrypt(&encrypted)?).to_string();
+                            let token =
+                                String::from_utf8_lossy(&self.decrypt(&encrypted)?).to_string();
                             self.finished = true;
                             return Ok(QrEvent::Token { token });
                         }
@@ -539,7 +548,8 @@ impl QrSession {
                 let nonce = self.decrypt(encrypted)?;
                 let digest = Sha256::digest(&nonce);
                 let proof = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest);
-                self.send(json!({ "op": "nonce_proof", "proof": proof })).await?;
+                self.send(json!({ "op": "nonce_proof", "proof": proof }))
+                    .await?;
                 Ok(QrEvent::Pending)
             }
             "pending_remote_init" => {
@@ -640,7 +650,9 @@ async fn read_until_hello(
                 .unwrap_or(41_250));
         }
     }
-    Err(Error::GatewayClosed("remote auth closed before hello".into()))
+    Err(Error::GatewayClosed(
+        "remote auth closed before hello".into(),
+    ))
 }
 
 #[cfg(test)]
@@ -762,9 +774,7 @@ mod tests {
         let ciphertext = exported
             .encrypt(&mut rng, Oaep::new::<Sha256>(), nonce)
             .unwrap();
-        let plain = private
-            .decrypt(Oaep::new::<Sha256>(), &ciphertext)
-            .unwrap();
+        let plain = private.decrypt(Oaep::new::<Sha256>(), &ciphertext).unwrap();
         assert_eq!(plain, nonce);
 
         // The proof is base64url(sha256(nonce)) with padding stripped.

@@ -4,9 +4,7 @@
 use crate::chat;
 use crate::theme::Theme;
 use crate::ui::{icons, Icon};
-use eframe::egui::{
-    Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Ui, Vec2,
-};
+use eframe::egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Ui, Vec2};
 use nexus_core::models::User;
 
 #[derive(Default)]
@@ -31,13 +29,13 @@ pub fn voice_block(
     ui.painter().rect_filled(
         full,
         CornerRadius::ZERO,
-        theme.palette.bg_user_panel.lerp(crate::theme::Color(theme.text_strong()), 0.03),
+        theme
+            .palette
+            .bg_user_panel
+            .lerp(crate::theme::Color(theme.text_strong()), 0.03),
     );
     ui.add_space(6.0);
-    let (row, _) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), 40.0),
-        Sense::hover(),
-    );
+    let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::hover());
     let painter = ui.painter();
     painter.text(
         Pos2::new(row.min.x + 10.0, row.min.y + 10.0),
@@ -76,7 +74,7 @@ pub fn voice_block(
         let r = Rect::from_min_size(Pos2::new(x, row.center().y - 15.0), Vec2::splat(30.0));
         let resp = ui.interact(
             r,
-            ui.id().with("voice").with(icon as u8),
+            ui.scope_id().with("voice").with(icon as u8),
             Sense::click(),
         );
         if resp.hovered() {
@@ -169,7 +167,7 @@ pub fn user_panel(
     let mut slot = |ui: &mut Ui, icon: Icon, active: bool, tint: Option<Color32>| -> bool {
         x -= 32.0;
         let r = Rect::from_min_size(Pos2::new(x, rect.center().y - 16.0), Vec2::splat(32.0));
-        let resp = ui.interact(r, ui.id().with("up").with(icon as u8), Sense::click());
+        let resp = ui.interact(r, ui.scope_id().with("up").with(icon as u8), Sense::click());
         if resp.hovered() {
             ui.painter()
                 .rect_filled(r.shrink(2.0), theme.radius(4.0), theme.overlay(0.08));

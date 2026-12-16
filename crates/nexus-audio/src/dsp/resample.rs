@@ -167,7 +167,11 @@ mod tests {
         let input = tone(21_000.0, 48_000, 4_800);
         let out = convert(&input, 48_000, 32_000);
         let tail = &out[500..out.len() - 500];
-        assert!(rms(tail) < 0.05, "aliased energy should be filtered: {}", rms(tail));
+        assert!(
+            rms(tail) < 0.05,
+            "aliased energy should be filtered: {}",
+            rms(tail)
+        );
     }
 
     #[test]

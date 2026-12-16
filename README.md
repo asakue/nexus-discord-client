@@ -156,7 +156,7 @@ audio opened: mic = ..., speakers = ..., codec = pcm-s16le
 - **DAVE / voice E2EE is not implemented.** Servers that enforce Discord's end-to-end encryption protocol can reject the voice connection.
 - **Everything here is against Discord's ToS.** This is an unofficial client; signing in with a password, a QR approval or a copied token can all get the account terminated. Bot tokens (`Bot <token>`) work for the REST/gateway paths but bots cannot use the same voice flow.
 - Captchas cannot be automated (and should not be). If Discord decides your login needs one, use the QR tab.
-- Attachments and avatars are listed, not downloaded — there is no image decoder wired into the renderer yet, so no inline image previews or remote guild icons (placeholder tiles are painted instead).
+- Attachments and avatars are downloaded and drawn (crates/nexus-ui/src/ui/images.rs): profile pictures and guild icons are fetched on a worker thread, decoded with image, cached on disk and drawn as round textures. Message attachments are still listed rather than inlined, so there are no attachment previews yet.
 - No message search, threads, forums, DMs creation UI, or file upload UI (the REST layer can upload, the composer does not expose it yet).
 - The theme studio is not covered by automated tests; it was verified by hand.
 - The window is single-process and polls the network worker every 10 ms; that is plenty for chat, and it keeps the audio path out of the async runtime.

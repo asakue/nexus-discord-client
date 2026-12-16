@@ -109,7 +109,7 @@ pub async fn connect(creds: VoiceCredentials) -> Result<VoiceSession> {
             "streams": [],
         }
     });
-    write.send(WsMsg::Text(identify.to_string().into())).await?;
+    write.send(WsMsg::Text(identify.to_string())).await?;
 
     let mut ticker = tokio::time::interval(Duration::from_millis(heartbeat_interval.max(1000)));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -123,7 +123,7 @@ pub async fn connect(creds: VoiceCredentials) -> Result<VoiceSession> {
                 if ack_pending {
                     return Err(Error::Voice("voice heartbeat was not acknowledged".into()));
                 }
-                write.send(WsMsg::Text(json!({ "op": 3, "d": Value::Null }).to_string().into())).await?;
+                write.send(WsMsg::Text(json!({ "op": 3, "d": Value::Null }).to_string())).await?;
                 ack_pending = true;
             }
             frame = read.next() => {
@@ -136,7 +136,7 @@ pub async fn connect(creds: VoiceCredentials) -> Result<VoiceSession> {
                 let frame = frame.map_err(|e| Error::Voice(e.to_string()))?;
                 let text = match &frame {
                     WsMsg::Text(t) => t.as_str().to_string(),
-                    WsMsg::Binary(b) => String::from_utf8_lossy(&b).to_string(),
+                    WsMsg::Binary(b) => String::from_utf8_lossy(b).to_string(),
                     WsMsg::Close(_) => return Err(Error::Voice("voice socket closed".into())),
                     _ => continue,
                 };
@@ -192,7 +192,7 @@ pub async fn connect(creds: VoiceCredentials) -> Result<VoiceSession> {
                                     "mode": chosen.as_str(),
                                 }
                             }
-                        }).to_string().into())).await?;
+                        }).to_string())).await?;
 
                         selected_addr = Some(external);
                         socket = Some(Arc::new(udp));
@@ -220,7 +220,7 @@ pub async fn connect(creds: VoiceCredentials) -> Result<VoiceSession> {
                     }
                     6 => {
                         // Server heartbeat, echo it back.
-                        write.send(WsMsg::Text(json!({ "op": 3, "d": Value::Null }).to_string().into())).await?;
+                        write.send(WsMsg::Text(json!({ "op": 3, "d": Value::Null }).to_string())).await?;
                     }
                     3 => ack_pending = false,
                     9 | 13 => return Err(Error::Voice("voice session was invalidated".into())),
@@ -231,15 +231,14 @@ pub async fn connect(creds: VoiceCredentials) -> Result<VoiceSession> {
     }
 
     let _ = selected_addr;
-    let socket = socket.ok_or_else(|| Error::Voice("no UDP socket for the voice session".into()))?;
+    let socket =
+        socket.ok_or_else(|| Error::Voice("no UDP socket for the voice session".into()))?;
     let ssrc = ssrc.ok_or_else(|| Error::Voice("voice ready had no ssrc".into()))?;
 
     // Announce that we are about to speak.
     let _ = write
         .send(WsMsg::Text(
-            json!({ "op": 5, "d": { "speaking": 1, "delay": 0, "ssrc": ssrc } })
-                .to_string()
-                .into(),
+            json!({ "op": 5, "d": { "speaking": 1, "delay": 0, "ssrc": ssrc } }).to_string(),
         ))
         .await;
     // Fire and forget the socket close: the RTP socket stays alive in the session.
@@ -258,7 +257,8 @@ pub async fn connect(creds: VoiceCredentials) -> Result<VoiceSession> {
 }
 
 async fn next_json(
-    read: &mut (impl StreamExt<Item = std::result::Result<WsMsg, tokio_tungstenite::tungstenite::Error>> + Unpin),
+    read: &mut (impl StreamExt<Item = std::result::Result<WsMsg, tokio_tungstenite::tungstenite::Error>>
+              + Unpin),
     timeout: Duration,
 ) -> Result<Value> {
     loop {
@@ -269,7 +269,7 @@ async fn next_json(
             .map_err(|e| Error::Voice(e.to_string()))?;
         let text = match &frame {
             WsMsg::Text(t) => t.as_str().to_string(),
-            WsMsg::Binary(b) => String::from_utf8_lossy(&b).to_string(),
+            WsMsg::Binary(b) => String::from_utf8_lossy(b).to_string(),
             _ => continue,
         };
         return Ok(serde_json::from_str(&text)?);
@@ -291,12 +291,7 @@ fn resolve_voice_ip(host: &str) -> Result<String> {
 }
 
 /// Send Discord's 74-byte IP-discovery packet and parse the answer.
-fn discover_external_addr(
-    socket: &UdpSocket,
-    ip: &str,
-    port: u16,
-    ssrc: u32,
-) -> Result<String> {
+fn discover_external_addr(socket: &UdpSocket, ip: &str, port: u16, ssrc: u32) -> Result<String> {
     let mut packet = [0u8; 74];
     packet[0..2].copy_from_slice(&1u16.to_be_bytes());
     packet[2..4].copy_from_slice(&70u16.to_be_bytes());

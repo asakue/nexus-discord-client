@@ -3,10 +3,10 @@
 pub mod app;
 pub mod bridge;
 pub mod chat;
-pub mod panels;
 pub mod prefs;
 pub mod theme;
 pub mod ui;
+pub mod voicebar;
 pub mod widgets;
 
 pub use app::NexusApp;

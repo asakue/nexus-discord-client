@@ -83,7 +83,10 @@ pub enum UiEvent {
     LoginFailed(String),
     LoginChallenge(LoginChallenge),
     Guilds(Vec<Guild>),
-    GuildChannels { guild: Id, channels: Vec<Channel> },
+    GuildChannels {
+        guild: Id,
+        channels: Vec<Channel>,
+    },
     Dms(Vec<Channel>),
     Messages {
         channel: Id,

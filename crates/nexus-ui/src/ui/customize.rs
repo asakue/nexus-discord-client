@@ -39,9 +39,13 @@ pub fn overview(
                         .color(theme.palette.text.0),
                 );
                 ui.label(
-                    RichText::new(if theme.dark { "тёмная" } else { "светлая" })
-                        .size(12.0)
-                        .color(theme.palette.text_faint.0),
+                    RichText::new(if theme.dark {
+                        "тёмная"
+                    } else {
+                        "светлая"
+                    })
+                    .size(12.0)
+                    .color(theme.palette.text_faint.0),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if editors::plain_button(ui, theme, "Редактировать цвета") {
@@ -51,7 +55,10 @@ pub fn overview(
             });
             ui.add_space(8.0);
             let swatches = theme.swatches();
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width().min(420.0), 26.0), Sense::hover());
+            let (rect, _) = ui.allocate_exact_size(
+                Vec2::new(ui.available_width().min(420.0), 26.0),
+                Sense::hover(),
+            );
             let seg = rect.width() / swatches.len() as f32;
             for (i, c) in swatches.iter().enumerate() {
                 let r = Rect::from_min_size(
@@ -59,9 +66,19 @@ pub fn overview(
                     Vec2::new(seg, rect.height()),
                 );
                 let radius = if i == 0 {
-                    CornerRadius { nw: 5, sw: 5, ne: 0, se: 0 }
+                    CornerRadius {
+                        nw: 5,
+                        sw: 5,
+                        ne: 0,
+                        se: 0,
+                    }
                 } else if i == swatches.len() - 1 {
-                    CornerRadius { nw: 0, sw: 0, ne: 5, se: 5 }
+                    CornerRadius {
+                        nw: 0,
+                        sw: 0,
+                        ne: 5,
+                        se: 5,
+                    }
                 } else {
                     CornerRadius::ZERO
                 };
@@ -143,11 +160,8 @@ fn preview(ui: &mut Ui, theme: &Theme) {
         // Too narrow for the mock: show a plain swatch strip instead of
         // letting the little client overflow its column.
         let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 40.0), Sense::hover());
-        ui.painter().rect_filled(
-            rect,
-            theme.radius(6.0),
-            theme.palette.bg_chat.0,
-        );
+        ui.painter()
+            .rect_filled(rect, theme.radius(6.0), theme.palette.bg_chat.0);
         return;
     }
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 190.0), Sense::hover());
@@ -162,9 +176,21 @@ fn preview(ui: &mut Ui, theme: &Theme) {
 
     // Rail.
     let rail_rect = Rect::from_min_size(rect.min, Vec2::new(52.0, rect.height()));
-    painter.rect_filled(rail_rect, CornerRadius { nw: 8, sw: 8, ne: 0, se: 0 }, theme.palette.bg_rail.0);
+    painter.rect_filled(
+        rail_rect,
+        CornerRadius {
+            nw: 8,
+            sw: 8,
+            ne: 0,
+            se: 0,
+        },
+        theme.palette.bg_rail.0,
+    );
     for i in 0..3 {
-        let c = Pos2::new(rail_rect.center().x, rail_rect.min.y + 26.0 + i as f32 * 40.0);
+        let c = Pos2::new(
+            rail_rect.center().x,
+            rail_rect.min.y + 26.0 + i as f32 * 40.0,
+        );
         let fill = if i == 0 {
             theme.palette.accent.0
         } else {
@@ -194,7 +220,10 @@ fn preview(ui: &mut Ui, theme: &Theme) {
         let y = side.min.y + 48.0 + i as f32 * 22.0;
         if i == 1 {
             painter.rect_filled(
-                Rect::from_min_size(Pos2::new(side.min.x + 6.0, y - 9.0), Vec2::new(side.width() - 12.0, 18.0)),
+                Rect::from_min_size(
+                    Pos2::new(side.min.x + 6.0, y - 9.0),
+                    Vec2::new(side.width() - 12.0, 18.0),
+                ),
                 CornerRadius::same(4),
                 theme.palette.active.0,
             );
@@ -202,7 +231,11 @@ fn preview(ui: &mut Ui, theme: &Theme) {
         painter.text(
             Pos2::new(side.min.x + 12.0, y),
             Align2::LEFT_CENTER,
-            if i % 3 == 0 { "#  общий" } else { "#  канал" },
+            if i % 3 == 0 {
+                "#  общий"
+            } else {
+                "#  канал"
+            },
             FontId::proportional(9.5),
             if i == 1 {
                 theme.palette.text.0
@@ -213,7 +246,10 @@ fn preview(ui: &mut Ui, theme: &Theme) {
     }
 
     // Chat.
-    let chat = Rect::from_min_max(Pos2::new(side.max.x, rect.min.y), Pos2::new(rect.max.x - 78.0, rect.max.y));
+    let chat = Rect::from_min_max(
+        Pos2::new(side.max.x, rect.min.y),
+        Pos2::new(rect.max.x - 78.0, rect.max.y),
+    );
     painter.rect_filled(chat, CornerRadius::ZERO, theme.palette.bg_chat.0);
     painter.rect_filled(
         Rect::from_min_size(chat.min, Vec2::new(chat.width(), 26.0)),
@@ -229,7 +265,11 @@ fn preview(ui: &mut Ui, theme: &Theme) {
     );
     for i in 0..3 {
         let y = chat.min.y + 44.0 + i as f32 * 34.0;
-        painter.circle_filled(Pos2::new(chat.min.x + 18.0, y), 10.0, crate::ui::name_color(&format!("u{i}")));
+        painter.circle_filled(
+            Pos2::new(chat.min.x + 18.0, y),
+            10.0,
+            crate::ui::name_color(&format!("u{i}")),
+        );
         painter.text(
             Pos2::new(chat.min.x + 34.0, y - 5.0),
             Align2::LEFT_CENTER,
@@ -261,10 +301,23 @@ fn preview(ui: &mut Ui, theme: &Theme) {
 
     // Members.
     let members = Rect::from_min_max(Pos2::new(chat.max.x, rect.min.y), rect.max);
-    painter.rect_filled(members, CornerRadius { nw: 0, sw: 0, ne: 8, se: 8 }, theme.palette.bg_sidebar.0);
+    painter.rect_filled(
+        members,
+        CornerRadius {
+            nw: 0,
+            sw: 0,
+            ne: 8,
+            se: 8,
+        },
+        theme.palette.bg_sidebar.0,
+    );
     for i in 0..3 {
         let y = members.min.y + 26.0 + i as f32 * 28.0;
-        painter.circle_filled(Pos2::new(members.min.x + 16.0, y), 8.0, crate::ui::name_color(&format!("m{i}")));
+        painter.circle_filled(
+            Pos2::new(members.min.x + 16.0, y),
+            8.0,
+            crate::ui::name_color(&format!("m{i}")),
+        );
         painter.text(
             Pos2::new(members.min.x + 30.0, y),
             Align2::LEFT_CENTER,
@@ -314,8 +367,7 @@ pub fn theme_editor(
             }
             ui.add_sized(
                 Vec2::new(150.0, 26.0),
-                egui::TextEdit::singleline(&mut state.new_theme)
-                    .hint_text("имя новой темы"),
+                egui::TextEdit::singleline(&mut state.new_theme).hint_text("имя новой темы"),
             );
         });
     });
@@ -324,7 +376,7 @@ pub fn theme_editor(
     let mut dirty = false;
     {
         let t = args.themes.active_theme_mut();
-        let mut p = &mut t.palette;
+        let p = &mut t.palette;
 
         editors::heading(ui, theme, "Поверхности");
         dirty |= editors::color_row(ui, theme, "Рельса серверов", &mut p.bg_rail);
@@ -365,23 +417,105 @@ pub fn theme_editor(
 
         editors::heading(ui, theme, "Формы и размеры");
         let m = &mut t.metrics;
-        dirty |= editors::float_row(ui, theme, "Радиус модальных окон", &mut m.radius_modal, 0.0..=24.0, "px");
-        dirty |= editors::float_row(ui, theme, "Радиус строк", &mut m.radius_channel, 0.0..=16.0, "px");
-        dirty |= editors::float_row(ui, theme, "Высота строки канала", &mut m.channel_row, 20.0..=44.0, "px");
-        dirty |= editors::float_row(ui, theme, "Высота шапки", &mut m.header_height, 36.0..=64.0, "px");
-        dirty |= editors::float_row(ui, theme, "Размер шрифта каналов", &mut m.font_channel, 12.0..=20.0, "px");
-        dirty |= editors::float_row(ui, theme, "Размер шрифта сообщений", &mut m.font_body, 12.0..=22.0, "px");
-        dirty |= editors::float_row(ui, theme, "Размер аватара", &mut m.avatar_message, 24.0..=64.0, "px");
-        dirty |= editors::float_row(ui, theme, "Отступ сообщений", &mut m.padding_chat, 0.0..=40.0, "px");
+        dirty |= editors::float_row(
+            ui,
+            theme,
+            "Радиус модальных окон",
+            &mut m.radius_modal,
+            0.0..=24.0,
+            "px",
+        );
+        dirty |= editors::float_row(
+            ui,
+            theme,
+            "Радиус строк",
+            &mut m.radius_channel,
+            0.0..=16.0,
+            "px",
+        );
+        dirty |= editors::float_row(
+            ui,
+            theme,
+            "Высота строки канала",
+            &mut m.channel_row,
+            20.0..=44.0,
+            "px",
+        );
+        dirty |= editors::float_row(
+            ui,
+            theme,
+            "Высота шапки",
+            &mut m.header_height,
+            36.0..=64.0,
+            "px",
+        );
+        dirty |= editors::float_row(
+            ui,
+            theme,
+            "Размер шрифта каналов",
+            &mut m.font_channel,
+            12.0..=20.0,
+            "px",
+        );
+        dirty |= editors::float_row(
+            ui,
+            theme,
+            "Размер шрифта сообщений",
+            &mut m.font_body,
+            12.0..=22.0,
+            "px",
+        );
+        dirty |= editors::float_row(
+            ui,
+            theme,
+            "Размер аватара",
+            &mut m.avatar_message,
+            24.0..=64.0,
+            "px",
+        );
+        dirty |= editors::float_row(
+            ui,
+            theme,
+            "Отступ сообщений",
+            &mut m.padding_chat,
+            0.0..=40.0,
+            "px",
+        );
 
         editors::heading(ui, theme, "Эффекты");
         let e = &mut t.effects;
         dirty |= editors::toggle_row(ui, theme, "Тени", "Мягкие тени под окнами", &mut e.shadows);
         dirty |= editors::toggle_row(ui, theme, "Анимации", "Плавные переходы", &mut e.animations);
-        dirty |= editors::toggle_row(ui, theme, "Свечение", "Ореол у активных элементов", &mut e.glow);
-        dirty |= editors::toggle_row(ui, theme, "Градиент", "Плавная заливка выбранного", &mut e.gradient);
-        dirty |= editors::float_row(ui, theme, "Прозрачность панелей", &mut e.transparency, 0.0..=0.7, "");
-        dirty |= editors::float_row(ui, theme, "Контраст текста", &mut e.text_contrast, 0.7..=1.5, "×");
+        dirty |= editors::toggle_row(
+            ui,
+            theme,
+            "Свечение",
+            "Ореол у активных элементов",
+            &mut e.glow,
+        );
+        dirty |= editors::toggle_row(
+            ui,
+            theme,
+            "Градиент",
+            "Плавная заливка выбранного",
+            &mut e.gradient,
+        );
+        dirty |= editors::float_row(
+            ui,
+            theme,
+            "Прозрачность панелей",
+            &mut e.transparency,
+            0.0..=0.7,
+            "",
+        );
+        dirty |= editors::float_row(
+            ui,
+            theme,
+            "Контраст текста",
+            &mut e.text_contrast,
+            0.7..=1.5,
+            "×",
+        );
     }
 
     if dirty {
@@ -408,15 +542,69 @@ pub fn layout_editor(
     let ui_prefs = &mut args.prefs.ui;
 
     editors::heading(ui, theme, "Элементы интерфейса");
-    dirty |= editors::toggle_row(ui, theme, "Рельса серверов", "Колонка слева с иконками серверов", &mut ui_prefs.show_rail);
-    dirty |= editors::toggle_row(ui, theme, "Панель профиля", "Аватар, микрофон и настройки внизу слева", &mut ui_prefs.show_user_panel);
-    dirty |= editors::toggle_row(ui, theme, "Аватары в чате", "Круглые аватары рядом с сообщениями", &mut ui_prefs.show_avatars);
-    dirty |= editors::toggle_row(ui, theme, "Время у сообщений", "Метка ЧЧ:ММ рядом с именем", &mut ui_prefs.show_timestamps);
-    dirty |= editors::toggle_row(ui, theme, "Панель действий", "Кнопки над сообщением при наведении", &mut ui_prefs.show_hover_toolbar);
-    dirty |= editors::toggle_row(ui, theme, "Реакции", "Строка реакций под сообщением", &mut ui_prefs.show_reactions);
-    dirty |= editors::toggle_row(ui, theme, "Тема канала", "Описание канала в шапке", &mut ui_prefs.show_topic);
-    dirty |= editors::toggle_row(ui, theme, "Свечение выбранного сервера", "Акцентный ореол у иконки", &mut ui_prefs.rail_glow);
-    dirty |= editors::toggle_row(ui, theme, "Подпись Nexus", "Небольшой логотип в шапке канала", &mut ui_prefs.show_wordmark);
+    dirty |= editors::toggle_row(
+        ui,
+        theme,
+        "Рельса серверов",
+        "Колонка слева с иконками серверов",
+        &mut ui_prefs.show_rail,
+    );
+    dirty |= editors::toggle_row(
+        ui,
+        theme,
+        "Панель профиля",
+        "Аватар, микрофон и настройки внизу слева",
+        &mut ui_prefs.show_user_panel,
+    );
+    dirty |= editors::toggle_row(
+        ui,
+        theme,
+        "Аватары в чате",
+        "Круглые аватары рядом с сообщениями",
+        &mut ui_prefs.show_avatars,
+    );
+    dirty |= editors::toggle_row(
+        ui,
+        theme,
+        "Время у сообщений",
+        "Метка ЧЧ:ММ рядом с именем",
+        &mut ui_prefs.show_timestamps,
+    );
+    dirty |= editors::toggle_row(
+        ui,
+        theme,
+        "Панель действий",
+        "Кнопки над сообщением при наведении",
+        &mut ui_prefs.show_hover_toolbar,
+    );
+    dirty |= editors::toggle_row(
+        ui,
+        theme,
+        "Реакции",
+        "Строка реакций под сообщением",
+        &mut ui_prefs.show_reactions,
+    );
+    dirty |= editors::toggle_row(
+        ui,
+        theme,
+        "Тема канала",
+        "Описание канала в шапке",
+        &mut ui_prefs.show_topic,
+    );
+    dirty |= editors::toggle_row(
+        ui,
+        theme,
+        "Свечение выбранного сервера",
+        "Акцентный ореол у иконки",
+        &mut ui_prefs.rail_glow,
+    );
+    dirty |= editors::toggle_row(
+        ui,
+        theme,
+        "Подпись Nexus",
+        "Небольшой логотип в шапке канала",
+        &mut ui_prefs.show_wordmark,
+    );
 
     editors::heading(ui, theme, "Плотность");
     let mut compact = ui_prefs.compact;
@@ -430,7 +618,14 @@ pub fn layout_editor(
         ui_prefs.compact = compact;
         dirty = true;
     }
-    let scale_changed = editors::float_row(ui, theme, "Масштаб интерфейса", &mut ui_prefs.scale, 0.8..=1.3, "×");
+    let scale_changed = editors::float_row(
+        ui,
+        theme,
+        "Масштаб интерфейса",
+        &mut ui_prefs.scale,
+        0.8..=1.3,
+        "×",
+    );
     let font_changed = editors::float_row(
         ui,
         theme,
@@ -446,13 +641,62 @@ pub fn layout_editor(
     editors::heading(ui, theme, "Размеры панелей");
     {
         let m = &mut args.themes.active_theme_mut().metrics;
-        dirty |= editors::float_row(ui, theme, "Ширина рельсы", &mut m.rail_width, 56.0..=96.0, "px");
-        dirty |= editors::float_row(ui, theme, "Ширина списка каналов", &mut m.sidebar_width, 180.0..=340.0, "px");
-        dirty |= editors::float_row(ui, theme, "Ширина списка участников", &mut m.member_width, 160.0..=340.0, "px");
-        dirty |= editors::float_row(ui, theme, "Размер иконки сервера", &mut m.rail_icon, 32.0..=56.0, "px");
-        dirty |= editors::float_row(ui, theme, "Отступ между серверами", &mut m.rail_gap, 0.0..=16.0, "px");
-        dirty |= editors::float_row(ui, theme, "Высота панели профиля", &mut m.user_panel_height, 40.0..=72.0, "px");
-        dirty |= editors::float_row(ui, theme, "Высота строки участника", &mut m.row_height, 22.0..=48.0, "px");
+        dirty |= editors::float_row(
+            ui,
+            theme,
+            "Ширина рельсы",
+            &mut m.rail_width,
+            56.0..=96.0,
+            "px",
+        );
+        dirty |= editors::float_row(
+            ui,
+            theme,
+            "Ширина списка каналов",
+            &mut m.sidebar_width,
+            180.0..=340.0,
+            "px",
+        );
+        dirty |= editors::float_row(
+            ui,
+            theme,
+            "Ширина списка участников",
+            &mut m.member_width,
+            160.0..=340.0,
+            "px",
+        );
+        dirty |= editors::float_row(
+            ui,
+            theme,
+            "Размер иконки сервера",
+            &mut m.rail_icon,
+            32.0..=56.0,
+            "px",
+        );
+        dirty |= editors::float_row(
+            ui,
+            theme,
+            "Отступ между серверами",
+            &mut m.rail_gap,
+            0.0..=16.0,
+            "px",
+        );
+        dirty |= editors::float_row(
+            ui,
+            theme,
+            "Высота панели профиля",
+            &mut m.user_panel_height,
+            40.0..=72.0,
+            "px",
+        );
+        dirty |= editors::float_row(
+            ui,
+            theme,
+            "Высота строки участника",
+            &mut m.row_height,
+            22.0..=48.0,
+            "px",
+        );
     }
 
     if dirty {
@@ -462,7 +706,12 @@ pub fn layout_editor(
     ui.add_space(12.0);
     if editors::plain_button(ui, theme, "Сбросить раскладку") {
         args.prefs.ui = UiPrefs::default();
-        if let Some(t) = args.themes.themes.iter().position(|t| t.name == "Discord Dark") {
+        if let Some(t) = args
+            .themes
+            .themes
+            .iter()
+            .position(|t| t.name == "Discord Dark")
+        {
             args.themes.active = t;
             args.prefs.theme = "Discord Dark".into();
         }
@@ -483,9 +732,20 @@ pub fn audio_editor(ui: &mut Ui, theme: &Theme, args: &mut settings::Args<'_>) {
     let stats = args.engine.last_stats();
     editors::heading(ui, theme, "Уровень микрофона");
     let history = args.engine.level_history();
-    widgets::level_meter(ui, ui.available_width().min(420.0), stats.input_db, stats.peak, theme);
+    widgets::level_meter(
+        ui,
+        ui.available_width().min(420.0),
+        stats.input_db,
+        stats.peak,
+        theme,
+    );
     ui.add_space(6.0);
-    widgets::history_bars(ui, &history, Vec2::new(ui.available_width().min(420.0), 34.0), theme);
+    widgets::history_bars(
+        ui,
+        &history,
+        Vec2::new(ui.available_width().min(420.0), 34.0),
+        theme,
+    );
     ui.add_space(4.0);
     ui.label(
         RichText::new(format!(
@@ -494,7 +754,11 @@ pub fn audio_editor(ui: &mut Ui, theme: &Theme, args: &mut settings::Args<'_>) {
             stats.noise_db,
             stats.reduction_db,
             stats.snr_db,
-            if stats.speech { "речь" } else { "тишина" },
+            if stats.speech {
+                "речь"
+            } else {
+                "тишина"
+            },
         ))
         .size(11.5)
         .color(theme.palette.text_faint.0),
@@ -503,34 +767,163 @@ pub fn audio_editor(ui: &mut Ui, theme: &Theme, args: &mut settings::Args<'_>) {
     let dsp = &mut args.prefs.dsp;
 
     editors::heading(ui, theme, "Усиление");
-    dirty |= editors::float_row(ui, theme, "Входной трим", &mut dsp.input_gain_db, -20.0..=20.0, " дБ");
-    dirty |= editors::float_row(ui, theme, "Выходная громкость", &mut dsp.output_gain_db, -20.0..=20.0, " дБ");
+    dirty |= editors::float_row(
+        ui,
+        theme,
+        "Входной трим",
+        &mut dsp.input_gain_db,
+        -20.0..=20.0,
+        " дБ",
+    );
+    dirty |= editors::float_row(
+        ui,
+        theme,
+        "Выходная громкость",
+        &mut dsp.output_gain_db,
+        -20.0..=20.0,
+        " дБ",
+    );
 
     editors::heading(ui, theme, "Шумоподавление");
-    dirty |= editors::toggle_row(ui, theme, "Спектральный шумодав", "Минимум-статистика + Винеровский фильтр", &mut dsp.denoise.enabled);
+    dirty |= editors::toggle_row(
+        ui,
+        theme,
+        "Спектральный шумодав",
+        "Минимум-статистика + Винеровский фильтр",
+        &mut dsp.denoise.enabled,
+    );
     dirty |= editors::float_row(ui, theme, "Сила", &mut dsp.denoise.strength, 0.0..=1.0, "");
-    dirty |= editors::float_row(ui, theme, "Нижний порог", &mut dsp.denoise.floor_db, -40.0..=0.0, " дБ");
-    dirty |= editors::float_row(ui, theme, "Скорость адаптации", &mut dsp.denoise.adapt_rate, 0.005..=0.2, "");
+    dirty |= editors::float_row(
+        ui,
+        theme,
+        "Нижний порог",
+        &mut dsp.denoise.floor_db,
+        -40.0..=0.0,
+        " дБ",
+    );
+    dirty |= editors::float_row(
+        ui,
+        theme,
+        "Скорость адаптации",
+        &mut dsp.denoise.adapt_rate,
+        0.005..=0.2,
+        "",
+    );
 
     editors::heading(ui, theme, "Гейт");
-    dirty |= editors::toggle_row(ui, theme, "Шумовой гейт", "Закрывает микрофон между фразами", &mut dsp.gate.enabled);
-    dirty |= editors::float_row(ui, theme, "Порог", &mut dsp.gate.threshold_db, -80.0..=-10.0, " дБ");
-    dirty |= editors::float_row(ui, theme, "Гистерезис", &mut dsp.gate.hysteresis_db, 0.0..=20.0, " дБ");
-    dirty |= editors::float_row(ui, theme, "Атака", &mut dsp.gate.attack_ms, 0.5..=50.0, " мс");
-    dirty |= editors::float_row(ui, theme, "Спад", &mut dsp.gate.release_ms, 10.0..=500.0, " мс");
+    dirty |= editors::toggle_row(
+        ui,
+        theme,
+        "Шумовой гейт",
+        "Закрывает микрофон между фразами",
+        &mut dsp.gate.enabled,
+    );
+    dirty |= editors::float_row(
+        ui,
+        theme,
+        "Порог",
+        &mut dsp.gate.threshold_db,
+        -80.0..=-10.0,
+        " дБ",
+    );
+    dirty |= editors::float_row(
+        ui,
+        theme,
+        "Гистерезис",
+        &mut dsp.gate.hysteresis_db,
+        0.0..=20.0,
+        " дБ",
+    );
+    dirty |= editors::float_row(
+        ui,
+        theme,
+        "Атака",
+        &mut dsp.gate.attack_ms,
+        0.5..=50.0,
+        " мс",
+    );
+    dirty |= editors::float_row(
+        ui,
+        theme,
+        "Спад",
+        &mut dsp.gate.release_ms,
+        10.0..=500.0,
+        " мс",
+    );
 
     editors::heading(ui, theme, "Автогромкость и лимитер");
-    dirty |= editors::toggle_row(ui, theme, "AGC", "Держит уровень речи постоянным", &mut dsp.agc.enabled);
-    dirty |= editors::float_row(ui, theme, "Целевой уровень", &mut dsp.agc.target_db, -40.0..=-6.0, " дБ");
-    dirty |= editors::float_row(ui, theme, "Максимум усиления", &mut dsp.agc.max_gain_db, 0.0..=40.0, " дБ");
-    dirty |= editors::float_row(ui, theme, "Потолок лимитера", &mut dsp.agc.limiter_ceiling_db, -12.0..=0.0, " дБ");
+    dirty |= editors::toggle_row(
+        ui,
+        theme,
+        "AGC",
+        "Держит уровень речи постоянным",
+        &mut dsp.agc.enabled,
+    );
+    dirty |= editors::float_row(
+        ui,
+        theme,
+        "Целевой уровень",
+        &mut dsp.agc.target_db,
+        -40.0..=-6.0,
+        " дБ",
+    );
+    dirty |= editors::float_row(
+        ui,
+        theme,
+        "Максимум усиления",
+        &mut dsp.agc.max_gain_db,
+        0.0..=40.0,
+        " дБ",
+    );
+    dirty |= editors::float_row(
+        ui,
+        theme,
+        "Потолок лимитера",
+        &mut dsp.agc.limiter_ceiling_db,
+        -12.0..=0.0,
+        " дБ",
+    );
 
     editors::heading(ui, theme, "Эквалайзер");
-    dirty |= editors::toggle_row(ui, theme, "Включён", "Обрезка низа и три полосы", &mut dsp.eq.enabled);
-    dirty |= editors::float_row(ui, theme, "Обрез ниже", &mut dsp.eq.high_pass_hz, 20.0..=300.0, " Гц");
-    dirty |= editors::float_row(ui, theme, "Низ", &mut dsp.eq.low_gain_db, -12.0..=12.0, " дБ");
-    dirty |= editors::float_row(ui, theme, "Середина", &mut dsp.eq.mid_gain_db, -12.0..=12.0, " дБ");
-    dirty |= editors::float_row(ui, theme, "Верх", &mut dsp.eq.high_gain_db, -12.0..=12.0, " дБ");
+    dirty |= editors::toggle_row(
+        ui,
+        theme,
+        "Включён",
+        "Обрезка низа и три полосы",
+        &mut dsp.eq.enabled,
+    );
+    dirty |= editors::float_row(
+        ui,
+        theme,
+        "Обрез ниже",
+        &mut dsp.eq.high_pass_hz,
+        20.0..=300.0,
+        " Гц",
+    );
+    dirty |= editors::float_row(
+        ui,
+        theme,
+        "Низ",
+        &mut dsp.eq.low_gain_db,
+        -12.0..=12.0,
+        " дБ",
+    );
+    dirty |= editors::float_row(
+        ui,
+        theme,
+        "Середина",
+        &mut dsp.eq.mid_gain_db,
+        -12.0..=12.0,
+        " дБ",
+    );
+    dirty |= editors::float_row(
+        ui,
+        theme,
+        "Верх",
+        &mut dsp.eq.high_gain_db,
+        -12.0..=12.0,
+        " дБ",
+    );
 
     if dirty {
         args.engine.set_dsp(args.prefs.dsp.clone());

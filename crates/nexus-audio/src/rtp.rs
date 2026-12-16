@@ -51,7 +51,9 @@ impl RtpHeader {
             if packet.len() < RTP_HEADER_SIZE + 4 {
                 return None;
             }
-            let words = u16::from_be_bytes([packet[RTP_HEADER_SIZE + 2], packet[RTP_HEADER_SIZE + 3]]) as usize;
+            let words =
+                u16::from_be_bytes([packet[RTP_HEADER_SIZE + 2], packet[RTP_HEADER_SIZE + 3]])
+                    as usize;
             header_len += 4 + words * 4;
             if packet.len() < header_len {
                 return None;
@@ -84,7 +86,7 @@ pub fn build_header(seq: u16, timestamp: u32, ssrc: u32, audio_level: Option<u8>
         header.extend_from_slice(&EXT_PROFILE);
         header.extend_from_slice(&1u16.to_be_bytes());
         // -level as a signed byte in the high octet, then three reserved bytes.
-        let v = (-(level as i8)).min(0) as i8;
+        let v = (-(level as i8)).min(0);
         header.extend_from_slice(&[(v as u8), 0, 0, 0]);
     }
     header
@@ -126,7 +128,11 @@ impl VoiceCrypto {
             CryptoMode::Suffix => {
                 let mut rnd = [0u8; 24];
                 for (i, b) in rnd.iter_mut().enumerate() {
-                    *b = (self.counter.wrapping_mul(2_654_435_761).wrapping_add(i as u32) >> 7) as u8;
+                    *b = (self
+                        .counter
+                        .wrapping_mul(2_654_435_761)
+                        .wrapping_add(i as u32)
+                        >> 7) as u8;
                 }
                 self.counter = self.counter.wrapping_add(1);
                 (rnd, Some(rnd.to_vec()))
@@ -135,7 +141,14 @@ impl VoiceCrypto {
     }
 
     /// Encrypt one packet payload. Returns `header || ciphertext [|| suffix]`.
-    pub fn encrypt(&mut self, seq: u16, timestamp: u32, ssrc: u32, audio_level: Option<u8>, payload: &[u8]) -> Result<Vec<u8>> {
+    pub fn encrypt(
+        &mut self,
+        seq: u16,
+        timestamp: u32,
+        ssrc: u32,
+        audio_level: Option<u8>,
+        payload: &[u8],
+    ) -> Result<Vec<u8>> {
         let header = build_header(seq, timestamp, ssrc, audio_level);
         if self.mode == CryptoMode::Plain {
             let mut out = header;

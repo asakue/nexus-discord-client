@@ -186,7 +186,10 @@ mod tests {
             }
         }
         assert!(seen.contains(&10));
-        assert!(seen.contains(&16), "must not stall forever on a lost packet");
+        assert!(
+            seen.contains(&16),
+            "must not stall forever on a lost packet"
+        );
         assert!(jb.stats().lost >= 1);
     }
 

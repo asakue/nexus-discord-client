@@ -159,7 +159,7 @@ pub fn window(ctx: &egui::Context, state: &mut SettingsState, args: &mut Args<'_
     );
     let theme = args.theme.clone();
 
-    egui::Area::new(egui::Id::new("nexus-settings"))
+    egui::Area::new(egui::Id::unique("nexus-settings"))
         .fixed_pos(screen.min)
         .order(egui::Order::Foreground)
         .show(ctx, |ui| {
@@ -201,7 +201,13 @@ pub fn window(ctx: &egui::Context, state: &mut SettingsState, args: &mut Args<'_
                     let groups: [(&str, &[Tab]); 3] = [
                         (
                             "УЧЁТНАЯ ЗАПИСЬ",
-                            &[Tab::Account, Tab::Profile, Tab::Privacy, Tab::Apps, Tab::Devices],
+                            &[
+                                Tab::Account,
+                                Tab::Profile,
+                                Tab::Privacy,
+                                Tab::Apps,
+                                Tab::Devices,
+                            ],
                         ),
                         (
                             "ПРИЛОЖЕНИЕ",
@@ -217,7 +223,12 @@ pub fn window(ctx: &egui::Context, state: &mut SettingsState, args: &mut Args<'_
                         ),
                         (
                             "NEXUS · КЛИЕНТ",
-                            &[Tab::Client, Tab::ClientTheme, Tab::ClientLayout, Tab::ClientAudio],
+                            &[
+                                Tab::Client,
+                                Tab::ClientTheme,
+                                Tab::ClientLayout,
+                                Tab::ClientAudio,
+                            ],
                         ),
                     ];
                     for (group, tabs) in groups {
@@ -255,7 +266,11 @@ pub fn window(ctx: &egui::Context, state: &mut SettingsState, args: &mut Args<'_
                 Pos2::new(right.max.x - 28.0, right.min.y + 26.0),
                 Vec2::splat(28.0),
             );
-            let close = page_ui.interact(close_rect, egui::Id::new("settings-close"), Sense::click());
+            let close = page_ui.interact(
+                close_rect,
+                egui::Id::unique("settings-close"),
+                Sense::click(),
+            );
             page_ui.painter().text(
                 close_rect.center(),
                 Align2::CENTER_CENTER,
@@ -313,14 +328,7 @@ pub fn window(ctx: &egui::Context, state: &mut SettingsState, args: &mut Args<'_
                         Tab::Apps => apps_page(ui, &theme),
                         Tab::Devices => devices_page(ui, &theme, args),
                         Tab::Appearance => {
-                            appearance_page(
-                                ui,
-                                &theme,
-                                state,
-                                args,
-                                &mut theme_changed,
-                                page_width,
-                            )
+                            appearance_page(ui, &theme, state, args, &mut theme_changed, page_width)
                         }
                         Tab::Voice => voice_page(ui, &theme, args),
                         Tab::Notifications => notifications_page(ui, &theme, args),
@@ -328,7 +336,9 @@ pub fn window(ctx: &egui::Context, state: &mut SettingsState, args: &mut Args<'_
                         Tab::Language => language_page(ui, &theme, args),
                         Tab::Advanced => advanced_page(ui, &theme, args),
                         Tab::About => about_page(ui, &theme, args),
-                        Tab::Client => customize::overview(ui, &theme, state, args, &mut theme_changed),
+                        Tab::Client => {
+                            customize::overview(ui, &theme, state, args, &mut theme_changed)
+                        }
                         Tab::ClientTheme => {
                             customize::theme_editor(ui, &theme, state, args, &mut theme_changed)
                         }
@@ -366,7 +376,7 @@ pub fn window(ctx: &egui::Context, state: &mut SettingsState, args: &mut Args<'_
             // Saved/error toast inside the modal.
             if let Some((text, at)) = &state.flash {
                 if at.elapsed().as_secs_f32() < 2.5 {
-                    egui::Area::new(egui::Id::new("settings-flash"))
+                    egui::Area::new(egui::Id::unique("settings-flash"))
                         .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -24.0))
                         .order(egui::Order::Tooltip)
                         .show(ctx, |ui| {
@@ -377,9 +387,7 @@ pub fn window(ctx: &egui::Context, state: &mut SettingsState, args: &mut Args<'_
                                 .inner_margin(egui::Margin::symmetric(14, 8))
                                 .show(ui, |ui| {
                                     ui.label(
-                                        RichText::new(text)
-                                            .size(13.0)
-                                            .color(theme.palette.text.0),
+                                        RichText::new(text).size(13.0).color(theme.palette.text.0),
                                     );
                                 });
                         });
@@ -405,11 +413,8 @@ fn account_page(ui: &mut Ui, theme: &Theme, args: &mut Args<'_>, changed: &mut b
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(80.0), Sense::hover());
-                ui.painter().circle_filled(
-                    rect.center(),
-                    40.0,
-                    crate::ui::name_color(&name),
-                );
+                ui.painter()
+                    .circle_filled(rect.center(), 40.0, crate::ui::name_color(&name));
                 ui.painter().text(
                     rect.center(),
                     Align2::CENTER_CENTER,
@@ -442,7 +447,9 @@ fn account_page(ui: &mut Ui, theme: &Theme, args: &mut Args<'_>, changed: &mut b
                         ConnectionStatus::Connecting | ConnectionStatus::Identifying => {
                             (theme.palette.status_idle.0, "Подключение")
                         }
-                        ConnectionStatus::Resuming => (theme.palette.status_idle.0, "Возобновление"),
+                        ConnectionStatus::Resuming => {
+                            (theme.palette.status_idle.0, "Возобновление")
+                        }
                         ConnectionStatus::Reconnecting { .. } => {
                             (theme.palette.status_idle.0, "Переподключение")
                         }
@@ -453,7 +460,11 @@ fn account_page(ui: &mut Ui, theme: &Theme, args: &mut Args<'_>, changed: &mut b
                     ui.horizontal(|ui| {
                         let (r, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
                         ui.painter().circle_filled(r.center(), 4.0, dot);
-                        ui.label(RichText::new(label).size(13.0).color(theme.palette.text_muted.0));
+                        ui.label(
+                            RichText::new(label)
+                                .size(13.0)
+                                .color(theme.palette.text_muted.0),
+                        );
                     });
                 });
             });
@@ -506,12 +517,10 @@ fn profile_page(ui: &mut Ui, theme: &Theme, args: &mut Args<'_>) {
         ui.painter()
             .rect_filled(banner, CornerRadius::same(8), theme.palette.accent.0);
         let avatar = Pos2::new(banner.min.x + 30.0, banner.max.y);
-        ui.painter().circle_filled(avatar, 26.0, theme.palette.bg_panel.0);
-        ui.painter().circle_filled(
-            avatar,
-            22.0,
-            crate::ui::name_color(&name),
-        );
+        ui.painter()
+            .circle_filled(avatar, 26.0, theme.palette.bg_panel.0);
+        ui.painter()
+            .circle_filled(avatar, 22.0, crate::ui::name_color(&name));
         ui.painter().text(
             avatar,
             Align2::CENTER_CENTER,
@@ -647,22 +656,20 @@ fn appearance_page(
                 ui.vertical(|ui| {
                     ui.set_width(card_w);
                     let theme_ref = args.themes.themes[*index].clone();
-                    if editors::theme_preview(ui, &theme_ref, Vec2::new(card_w, 110.0), selected) {
-                        if !selected {
-                            picked = Some((*index, name.clone()));
-                        }
+                    if editors::theme_preview(ui, &theme_ref, Vec2::new(card_w, 110.0), selected)
+                        && !selected
+                    {
+                        picked = Some((*index, name.clone()));
                     }
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(name)
-                                .font(crate::ui::bold(13.0))
-                                .color(if selected {
-                                    theme.text_strong()
-                                } else {
-                                    theme.palette.text_muted.0
-                                }),
-                        );
+                        ui.label(RichText::new(name).font(crate::ui::bold(13.0)).color(
+                            if selected {
+                                theme.text_strong()
+                            } else {
+                                theme.palette.text_muted.0
+                            },
+                        ));
                         if selected {
                             ui.label(
                                 RichText::new("• выбрана")
@@ -769,17 +776,38 @@ fn voice_page(ui: &mut Ui, theme: &Theme, args: &mut Args<'_>) {
 
     let mut pick_in = current_in.clone();
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Микрофон").size(13.0).color(theme.palette.text_muted.0));
+        ui.label(
+            RichText::new("Микрофон")
+                .size(13.0)
+                .color(theme.palette.text_muted.0),
+        );
         egui::ComboBox::from_id_salt("mic-device")
             .selected_text(short(&pick_in, 42))
             .width(360.0)
             .show_ui(ui, |ui| {
-                if ui.selectable_label(pick_in == "Системный по умолчанию", "Системный по умолчанию").clicked() {
+                if ui
+                    .selectable_label(
+                        pick_in == "Системный по умолчанию",
+                        "Системный по умолчанию",
+                    )
+                    .clicked()
+                {
                     pick_in = "Системный по умолчанию".into();
                 }
                 for device in &inputs {
-                    let label = format!("{}{}", device.name, if device.is_default { " (по умолчанию)" } else { "" });
-                    if ui.selectable_label(pick_in == device.name, short(&label, 60)).clicked() {
+                    let label = format!(
+                        "{}{}",
+                        device.name,
+                        if device.is_default {
+                            " (по умолчанию)"
+                        } else {
+                            ""
+                        }
+                    );
+                    if ui
+                        .selectable_label(pick_in == device.name, short(&label, 60))
+                        .clicked()
+                    {
                         pick_in = device.name.clone();
                     }
                 }
@@ -799,17 +827,38 @@ fn voice_page(ui: &mut Ui, theme: &Theme, args: &mut Args<'_>) {
 
     let mut pick_out = current_out.clone();
     ui.horizontal(|ui| {
-        ui.label(RichText::new("Динамики").size(13.0).color(theme.palette.text_muted.0));
+        ui.label(
+            RichText::new("Динамики")
+                .size(13.0)
+                .color(theme.palette.text_muted.0),
+        );
         egui::ComboBox::from_id_salt("out-device")
             .selected_text(short(&pick_out, 42))
             .width(360.0)
             .show_ui(ui, |ui| {
-                if ui.selectable_label(pick_out == "Системный по умолчанию", "Системный по умолчанию").clicked() {
+                if ui
+                    .selectable_label(
+                        pick_out == "Системный по умолчанию",
+                        "Системный по умолчанию",
+                    )
+                    .clicked()
+                {
                     pick_out = "Системный по умолчанию".into();
                 }
                 for device in &outputs {
-                    let label = format!("{}{}", device.name, if device.is_default { " (по умолчанию)" } else { "" });
-                    if ui.selectable_label(pick_out == device.name, short(&label, 60)).clicked() {
+                    let label = format!(
+                        "{}{}",
+                        device.name,
+                        if device.is_default {
+                            " (по умолчанию)"
+                        } else {
+                            ""
+                        }
+                    );
+                    if ui
+                        .selectable_label(pick_out == device.name, short(&label, 60))
+                        .clicked()
+                    {
                         pick_out = device.name.clone();
                     }
                 }

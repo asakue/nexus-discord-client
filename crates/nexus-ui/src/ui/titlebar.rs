@@ -19,20 +19,16 @@ pub struct ChromeAction {
 /// Draw the title bar. Returns whether the user asked to close the window.
 pub fn titlebar(ui: &mut Ui, theme: &Theme) -> ChromeAction {
     let mut action = ChromeAction::default();
-    let (rect, _) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), HEIGHT),
-        Sense::hover(),
-    );
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), HEIGHT), Sense::hover());
     let bar_color = if theme.dark {
         theme.palette.bg_rail.0
     } else {
         theme.palette.bg_sidebar.0
     };
-    ui.painter().rect_filled(rect, egui::CornerRadius::ZERO, bar_color);
+    ui.painter()
+        .rect_filled(rect, egui::CornerRadius::ZERO, bar_color);
 
-    let maximized = ui
-        .ctx()
-        .input(|i| i.viewport().maximized.unwrap_or(false));
+    let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
 
     // ---- window buttons ----
     let mut x = rect.max.x;
@@ -41,7 +37,7 @@ pub fn titlebar(ui: &mut Ui, theme: &Theme) -> ChromeAction {
         let r = Rect::from_min_size(Pos2::new(x, rect.min.y), Vec2::new(BUTTON_W, HEIGHT));
         let resp = ui.interact(
             r,
-            ui.id().with("wbtn").with(icon as u8),
+            ui.scope_id().with("wbtn").with(icon as u8),
             Sense::click(),
         );
         let hovered = resp.hovered();
@@ -69,7 +65,11 @@ pub fn titlebar(ui: &mut Ui, theme: &Theme) -> ChromeAction {
     }
     if button(
         ui,
-        if maximized { Icon::Restore } else { Icon::Maximize },
+        if maximized {
+            Icon::Restore
+        } else {
+            Icon::Maximize
+        },
         false,
     ) {
         ui.ctx().send_viewport_cmd(if maximized {
@@ -82,7 +82,11 @@ pub fn titlebar(ui: &mut Ui, theme: &Theme) -> ChromeAction {
         Pos2::new(x - BUTTON_W, rect.min.y),
         Vec2::new(BUTTON_W, HEIGHT),
     );
-    let min_resp = ui.interact(minimize_rect, ui.id().with("wbtn-min"), Sense::click());
+    let min_resp = ui.interact(
+        minimize_rect,
+        ui.scope_id().with("wbtn-min"),
+        Sense::click(),
+    );
     if min_resp.hovered() {
         ui.painter()
             .rect_filled(minimize_rect, egui::CornerRadius::ZERO, theme.overlay(0.09));
@@ -105,7 +109,11 @@ pub fn titlebar(ui: &mut Ui, theme: &Theme) -> ChromeAction {
 
     // ---- drag area (everything left of the buttons) ----
     let drag_rect = Rect::from_min_max(rect.min, Pos2::new(x, rect.max.y));
-    let drag = ui.interact(drag_rect, ui.id().with("titlebar-drag"), Sense::click_and_drag());
+    let drag = ui.interact(
+        drag_rect,
+        ui.scope_id().with("titlebar-drag"),
+        Sense::click_and_drag(),
+    );
     if drag.drag_started() {
         ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
     }
@@ -167,7 +175,9 @@ pub fn edge_resize(ctx: &egui::Context) {
             egui::ResizeDirection::NorthEast | egui::ResizeDirection::SouthWest => {
                 CursorIcon::ResizeNeSw
             }
-            egui::ResizeDirection::East | egui::ResizeDirection::West => CursorIcon::ResizeHorizontal,
+            egui::ResizeDirection::East | egui::ResizeDirection::West => {
+                CursorIcon::ResizeHorizontal
+            }
             _ => CursorIcon::ResizeVertical,
         };
         ctx.set_cursor_icon(cursor);
