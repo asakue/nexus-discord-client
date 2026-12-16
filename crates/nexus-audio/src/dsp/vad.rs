@@ -91,8 +91,7 @@ impl Vad {
         let zcr = crossings as f32 / buf.len() as f32;
         let voiced_bonus = if zcr < 0.25 { 3.0 } else { 0.0 };
 
-        let threshold = (self.noise_db + self.params.margin_db)
-            .max(self.params.min_threshold_db)
+        let threshold = (self.noise_db + self.params.margin_db).max(self.params.min_threshold_db)
             - voiced_bonus;
         self.snr_db = self.level_db - self.noise_db;
 

@@ -95,11 +95,8 @@ pub fn texture(ctx: &Context, url: &str) -> Option<TextureHandle> {
             Some(image) => {
                 let size = [image.width() as usize, image.height() as usize];
                 let color = egui::ColorImage::from_rgba_unmultiplied(size, image.as_raw());
-                let handle = ctx.load_texture(
-                    format!("avatar:{url}"),
-                    color,
-                    TextureOptions::LINEAR,
-                );
+                let handle =
+                    ctx.load_texture(format!("avatar:{url}"), color, TextureOptions::LINEAR);
                 cache.textures.insert(url.clone(), handle);
             }
             None => {

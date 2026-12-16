@@ -2,9 +2,7 @@
 
 use crate::theme::Theme;
 use crate::ui::{self, Icon};
-use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Ui, Vec2,
-};
+use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Ui, Vec2};
 
 #[derive(Clone)]
 pub struct Member {
@@ -40,10 +38,8 @@ pub fn members(ui: &mut Ui, theme: &Theme, list: &[Member]) {
                 ui.add_space(6.0);
 
                 for member in list {
-                    let (rect, response) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), 42.0),
-                        Sense::click(),
-                    );
+                    let (rect, response) = ui
+                        .allocate_exact_size(Vec2::new(ui.available_width(), 42.0), Sense::click());
                     let row = Rect::from_min_max(
                         Pos2::new(rect.min.x + 8.0, rect.min.y + 1.0),
                         Pos2::new(rect.max.x - 8.0, rect.max.y - 1.0),
@@ -65,7 +61,8 @@ pub fn members(ui: &mut Ui, theme: &Theme, list: &[Member]) {
                     let dot = Pos2::new(avatar_center.x + 11.0, avatar_center.y + 11.0);
                     ui.painter()
                         .circle_filled(dot, 7.0, theme.palette.bg_sidebar.0);
-                    ui.painter().circle_filled(dot, 5.0, member.status.color(theme));
+                    ui.painter()
+                        .circle_filled(dot, 5.0, member.status.color(theme));
 
                     let name_color = if hovered || member.is_me {
                         theme.text_strong()
@@ -117,8 +114,7 @@ pub fn members(ui: &mut Ui, theme: &Theme, list: &[Member]) {
                             );
                         }
                     }
-                    response
-                        .on_hover_text(format!("{}\n{}", member.name, member.status.label()));
+                    response.on_hover_text(format!("{}\n{}", member.name, member.status.label()));
                 }
                 ui.add_space(8.0);
             });

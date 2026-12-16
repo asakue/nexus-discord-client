@@ -3,9 +3,7 @@
 
 use crate::theme::Theme;
 use crate::ui::{icons, Icon};
-use eframe::egui::{
-    self, Align2, Color32, CornerRadius, Pos2, Rect, Response, Sense, Ui, Vec2,
-};
+use eframe::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, Response, Sense, Ui, Vec2};
 use nexus_core::models::Guild;
 use nexus_core::Id;
 use std::collections::HashMap;
@@ -34,16 +32,15 @@ struct Tile {
 /// One rail tile drawn by hand so the pill and the morph can be animated.
 fn tile(ui: &mut Ui, theme: &Theme, key: &str, tile: Tile) -> Response {
     let m = &theme.metrics;
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(m.rail_width, m.rail_icon),
-        Sense::click(),
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(m.rail_width, m.rail_icon), Sense::click());
+    let hover_t = ui.ctx().animate_bool(
+        ui.scope_id().with(format!("{key}-hover")),
+        response.hovered(),
     );
-    let hover_t = ui
-        .ctx()
-        .animate_bool(ui.id().with(format!("{key}-hover")), response.hovered());
     let sel_t = ui
         .ctx()
-        .animate_bool(ui.id().with(format!("{key}-sel")), tile.selected);
+        .animate_bool(ui.scope_id().with(format!("{key}-sel")), tile.selected);
     // Indicator: full height when selected, short on hover, a dot when unread.
     let pill_h = if tile.selected {
         m.rail_icon * 0.83
@@ -85,7 +82,8 @@ fn tile(ui: &mut Ui, theme: &Theme, key: &str, tile: Tile) -> Response {
             radius,
         );
     } else {
-        ui.painter().rect_filled(icon_rect, theme.radius(radius), tile.fill);
+        ui.painter()
+            .rect_filled(icon_rect, theme.radius(radius), tile.fill);
     }
     let painter = ui.painter();
 
@@ -168,8 +166,7 @@ pub fn rail(
         home.on_hover_text("Личные сообщения");
 
         ui.add_space(4.0);
-        let (sep_rect, _) =
-            ui.allocate_exact_size(Vec2::new(m.rail_width, 4.0), Sense::hover());
+        let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(m.rail_width, 4.0), Sense::hover());
         ui.painter().rect_filled(
             Rect::from_center_size(sep_rect.center(), Vec2::new(32.0, 2.0)),
             CornerRadius::ZERO,

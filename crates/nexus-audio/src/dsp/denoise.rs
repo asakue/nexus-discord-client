@@ -4,6 +4,13 @@
 //! gain smoothing (asymmetric attack/release to kill "musical noise") and a
 //! three-tap gain smoothing across frequency. The noise PSD is tracked with a
 //! two-speed estimator: fast while nobody is talking, slow during speech.
+//!
+//! The loops below index several buffers by the same bin number on purpose:
+//! they are written the way the published algorithm describes them, and the
+//! indexed form keeps the per-bin arithmetic on one screen. Iterator chains
+//! over five parallel arrays read worse, not better, so the lint is allowed.
+
+#![allow(clippy::needless_range_loop)]
 
 use rustfft::num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};
@@ -216,7 +223,7 @@ impl SpectralDenoiser {
 
         // ---- noise PSD: minimum statistics ------------------------------
         self.hop_count += 1;
-        if self.hop_count % MIN_STRIDE == 0 {
+        if self.hop_count.is_multiple_of(MIN_STRIDE) {
             let row = self.hist_idx * bins;
             self.min_hist[row..row + bins].copy_from_slice(&smooth);
             self.hist_idx = (self.hist_idx + 1) % MIN_WINDOW;
@@ -278,7 +285,11 @@ impl SpectralDenoiser {
         let mut sum_gain = 0.0f32;
         for i in 0..bins {
             let g = snr[i] / (snr[i] + alpha);
-            gains[i] = if g.is_finite() { g.clamp(floor_lin, 1.0) } else { 1.0 };
+            gains[i] = if g.is_finite() {
+                g.clamp(floor_lin, 1.0)
+            } else {
+                1.0
+            };
         }
 
         // Temporal smoothing: fast attack, slow release.
@@ -365,7 +376,10 @@ mod tests {
             energy_out += rms_db(&f);
         }
         let reduction = (energy_in - energy_out) / 40.0;
-        assert!(reduction > 6.0, "expected >6 dB reduction, got {reduction:.2}");
+        assert!(
+            reduction > 6.0,
+            "expected >6 dB reduction, got {reduction:.2}"
+        );
     }
 
     #[test]
@@ -392,7 +406,8 @@ mod tests {
         for block in 0..20 {
             let mut f: Vec<f32> = (0..960)
                 .map(|i| {
-                    0.4 * (std::f32::consts::TAU * 300.0 * (block * 960 + i) as f32 / 48_000.0).sin()
+                    0.4 * (std::f32::consts::TAU * 300.0 * (block * 960 + i) as f32 / 48_000.0)
+                        .sin()
                 })
                 .collect();
             let before = rms_db(&f);

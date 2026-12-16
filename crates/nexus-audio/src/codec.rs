@@ -46,11 +46,11 @@ impl AudioCodec for PcmCodec {
     }
 
     fn decode(&mut self, packet: &[u8], out: &mut Vec<f32>) -> Result<()> {
-        if packet.len() % 2 != 0 {
+        if !packet.len().is_multiple_of(2) {
             return Err(AudioError::Codec("odd length pcm packet".into()));
         }
         out.reserve(packet.len() / 2);
-        for chunk in packet.chunks_exact(2) {
+        for chunk in packet.as_chunks::<2>().0 {
             let s = i16::from_le_bytes([chunk[0], chunk[1]]);
             out.push(s as f32 / i16::MAX as f32);
         }
@@ -72,8 +72,9 @@ pub mod opus_backend {
 
     impl OpusCodec {
         pub fn new(bitrate_kbps: i32) -> Result<Self> {
-            let mut encoder = coder::Encoder::new(SampleRate::Hz48000, Channels::Mono, Application::Voip)
-                .map_err(|e| AudioError::Codec(format!("opus encoder: {e}")))?;
+            let mut encoder =
+                coder::Encoder::new(SampleRate::Hz48000, Channels::Mono, Application::Voip)
+                    .map_err(|e| AudioError::Codec(format!("opus encoder: {e}")))?;
             encoder
                 .set_bitrate(audiopus::Bitrate::BitsPerSecond(bitrate_kbps * 1000))
                 .map_err(|e| AudioError::Codec(format!("opus bitrate: {e}")))?;
@@ -113,7 +114,11 @@ pub mod opus_backend {
                 .decoder
                 .decode(Some(packet), &mut self.scratch, false)
                 .map_err(|e| AudioError::Codec(format!("opus decode: {e}")))?;
-            out.extend(self.scratch[..len].iter().map(|s| *s as f32 / i16::MAX as f32));
+            out.extend(
+                self.scratch[..len]
+                    .iter()
+                    .map(|s| *s as f32 / i16::MAX as f32),
+            );
             Ok(())
         }
     }

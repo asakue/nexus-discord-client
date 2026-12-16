@@ -98,7 +98,11 @@ pub fn channel_header(
             Pos2::new(x, rect.center().y - size * 0.5),
             Vec2::splat(size),
         );
-        let resp = ui.interact(r, ui.id().with(icon as u8).with(size as i32), Sense::click());
+        let resp = ui.interact(
+            r,
+            ui.scope_id().with(icon as u8).with(size as i32),
+            Sense::click(),
+        );
         if resp.hovered() {
             ui.painter()
                 .rect_filled(r.shrink(2.0), theme.radius(4.0), theme.overlay(0.06));
@@ -128,11 +132,8 @@ pub fn channel_header(
     if member_count > 0 {
         x -= 8.0;
         x -= 52.0;
-        let r = Rect::from_min_size(
-            Pos2::new(x, rect.center().y - 15.0),
-            Vec2::new(52.0, 30.0),
-        );
-        let resp = ui.interact(r, ui.id().with("members"), Sense::click());
+        let r = Rect::from_min_size(Pos2::new(x, rect.center().y - 15.0), Vec2::new(52.0, 30.0));
+        let resp = ui.interact(r, ui.scope_id().with("members"), Sense::click());
         if resp.hovered() {
             ui.painter()
                 .rect_filled(r.shrink(2.0), theme.radius(4.0), theme.overlay(0.06));
@@ -144,10 +145,7 @@ pub fn channel_header(
         };
         icons::draw(
             ui.painter(),
-            Rect::from_center_size(
-                Pos2::new(r.min.x + 12.0, r.center().y),
-                Vec2::splat(18.0),
-            ),
+            Rect::from_center_size(Pos2::new(r.min.x + 12.0, r.center().y), Vec2::splat(18.0)),
             Icon::Members,
             color,
         );
@@ -166,11 +164,8 @@ pub fn channel_header(
     // Search field, 144×28 like the real client.
     let width = 144.0f32.min((x - rect.min.x - 220.0).max(80.0));
     x -= width + 8.0;
-    let r = Rect::from_min_size(
-        Pos2::new(x, rect.center().y - 14.0),
-        Vec2::new(width, 28.0),
-    );
-    let resp = ui.interact(r, ui.id().with("search"), Sense::click());
+    let r = Rect::from_min_size(Pos2::new(x, rect.center().y - 14.0), Vec2::new(width, 28.0));
+    let resp = ui.interact(r, ui.scope_id().with("search"), Sense::click());
     ui.painter().rect_filled(
         r,
         theme.radius(4.0),
@@ -189,10 +184,7 @@ pub fn channel_header(
     );
     icons::draw(
         ui.painter(),
-        Rect::from_center_size(
-            Pos2::new(r.max.x - 14.0, r.center().y),
-            Vec2::splat(14.0),
-        ),
+        Rect::from_center_size(Pos2::new(r.max.x - 14.0, r.center().y), Vec2::splat(14.0)),
         Icon::Search,
         theme.palette.text_faint.alpha(0.8),
     );
@@ -249,13 +241,11 @@ fn reactions(ui: &mut Ui, theme: &Theme, message: &Message, me: Option<&User>) {
             } else {
                 theme.palette.reaction.0
             };
-            let text = RichText::new(label)
-                .size(14.0)
-                .color(if mine {
-                    theme.text_strong()
-                } else {
-                    theme.palette.text_muted.0
-                });
+            let text = RichText::new(label).size(14.0).color(if mine {
+                theme.text_strong()
+            } else {
+                theme.palette.text_muted.0
+            });
             let button = egui::Button::new(text)
                 .fill(bg)
                 .stroke(Stroke::new(1.0, theme.palette.divider.alpha(0.5)))
@@ -350,20 +340,19 @@ fn hover_toolbar(ui: &mut Ui, theme: &Theme, rect: Rect) {
         Stroke::new(1.0, Color32::from_black_alpha(60)),
         egui::StrokeKind::Inside,
     );
-    for (i, icon) in [Icon::AddReaction, Icon::Reply, Icon::More].iter().enumerate() {
+    for (i, icon) in [Icon::AddReaction, Icon::Reply, Icon::More]
+        .iter()
+        .enumerate()
+    {
         let r = Rect::from_min_size(
             Pos2::new(bar.min.x + 4.0 + i as f32 * 32.0, bar.min.y + 2.0),
             Vec2::splat(28.0),
         );
-        icons::draw(
-            painter,
-            r.shrink(6.0),
-            *icon,
-            theme.palette.text_muted.0,
-        );
+        icons::draw(painter, r.shrink(6.0), *icon, theme.palette.text_muted.0);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn message_row(
     ui: &mut Ui,
     theme: &Theme,
@@ -383,10 +372,8 @@ fn message_row(
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         if !grouped && show_avatars {
-            let (rect, resp) = ui.allocate_exact_size(
-                Vec2::new(gutter, m.avatar_message),
-                Sense::click(),
-            );
+            let (rect, resp) =
+                ui.allocate_exact_size(Vec2::new(gutter, m.avatar_message), Sense::click());
             let center = Pos2::new(rect.min.x + 16.0 + m.avatar_message * 0.5, rect.center().y);
             let color = chat::user_color(theme, &message.author);
             let avatar = message.author.avatar_url(96);
@@ -443,10 +430,12 @@ fn message_row(
             if let Some(reference) = &message.referenced_message {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let (rect, _) =
-                        ui.allocate_exact_size(Vec2::new(3.0, 16.0), Sense::hover());
-                    ui.painter()
-                        .rect_filled(rect, theme.radius(2.0), theme.palette.text_faint.alpha(0.5));
+                    let (rect, _) = ui.allocate_exact_size(Vec2::new(3.0, 16.0), Sense::hover());
+                    ui.painter().rect_filled(
+                        rect,
+                        theme.radius(2.0),
+                        theme.palette.text_faint.alpha(0.5),
+                    );
                     ui.label(
                         RichText::new(reference.author.display_name())
                             .font(crate::ui::bold(13.0))
@@ -503,6 +492,7 @@ pub struct MessagesAction {
 }
 
 /// The scrolling message list with day dividers, grouping and typing state.
+#[allow(clippy::too_many_arguments)]
 pub fn messages(
     ui: &mut Ui,
     theme: &Theme,
@@ -598,11 +588,9 @@ pub fn messages(
                             .color(theme.palette.text_muted.0),
                     );
                     let t = ui.input(|i| i.time) as f32;
-                    let (dots, _) =
-                        ui.allocate_exact_size(Vec2::new(16.0, 12.0), Sense::hover());
+                    let (dots, _) = ui.allocate_exact_size(Vec2::new(16.0, 12.0), Sense::hover());
                     for i in 0..3 {
-                        let phase = ((t * 3.0 - i as f32 * 0.22).sin() * 0.5 + 0.5)
-                            .clamp(0.0, 1.0);
+                        let phase = ((t * 3.0 - i as f32 * 0.22).sin() * 0.5 + 0.5).clamp(0.0, 1.0);
                         ui.painter().circle_filled(
                             Pos2::new(dots.min.x + 3.0 + i as f32 * 5.0, dots.center().y + 3.0),
                             1.7,
@@ -619,8 +607,18 @@ pub fn messages(
 
 fn friendly_day(iso: &str) -> String {
     const MONTHS: [&str; 12] = [
-        "января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа", "сентября",
-        "октября", "ноября", "декабря",
+        "января",
+        "февраля",
+        "марта",
+        "апреля",
+        "мая",
+        "июня",
+        "июля",
+        "августа",
+        "сентября",
+        "октября",
+        "ноября",
+        "декабря",
     ];
     let parts: Vec<&str> = iso.split('-').collect();
     if parts.len() != 3 {
@@ -674,7 +672,9 @@ pub fn composer(
             if ui
                 .add(
                     egui::Button::new(
-                        RichText::new("Отменить").size(11.0).color(theme.palette.text_muted.0),
+                        RichText::new("Отменить")
+                            .size(11.0)
+                            .color(theme.palette.text_muted.0),
                     )
                     .fill(Color32::TRANSPARENT)
                     .stroke(Stroke::NONE),
@@ -687,13 +687,13 @@ pub fn composer(
         ui.add_space(2.0);
     }
 
-    let (outer, _) = ui.allocate_exact_size(
-        Vec2::new(ui.available_width(), 44.0),
-        Sense::hover(),
-    );
+    let (outer, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
     let rect = Rect::from_min_max(
         Pos2::new(outer.min.x + padding, outer.min.y),
-        Pos2::new((outer.max.x - padding).max(outer.min.x + padding + 80.0), outer.max.y),
+        Pos2::new(
+            (outer.max.x - padding).max(outer.min.x + padding + 80.0),
+            outer.max.y,
+        ),
     );
     ui.painter().rect_filled(
         rect,
@@ -704,7 +704,11 @@ pub fn composer(
     // Plus button, 24 px disc with a dark glyph.
     let plus_center = Pos2::new(rect.min.x + 16.0 + 12.0, rect.center().y);
     let plus_rect = Rect::from_center_size(plus_center, Vec2::splat(28.0));
-    let plus_resp = ui.interact(plus_rect, ui.id().with("composer-plus"), Sense::click());
+    let plus_resp = ui.interact(
+        plus_rect,
+        ui.scope_id().with("composer-plus"),
+        Sense::click(),
+    );
     ui.painter().circle_filled(
         plus_rect.center(),
         12.0,
@@ -725,11 +729,8 @@ pub fn composer(
     let mut x = rect.max.x - 12.0;
     for icon in [Icon::Smile, Icon::Sticker, Icon::Gif, Icon::Gift] {
         x -= 24.0;
-        let r = Rect::from_min_size(
-            Pos2::new(x, rect.center().y - 12.0),
-            Vec2::splat(24.0),
-        );
-        let resp = ui.interact(r, ui.id().with(icon as u8), Sense::click());
+        let r = Rect::from_min_size(Pos2::new(x, rect.center().y - 12.0), Vec2::splat(24.0));
+        let resp = ui.interact(r, ui.scope_id().with(icon as u8), Sense::click());
         icons::draw(
             ui.painter(),
             r,
@@ -767,9 +768,7 @@ pub fn composer(
     if response.changed() {
         action.typing = true;
     }
-    if response.has_focus()
-        && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift)
-    {
+    if response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift) {
         action.send = true;
     }
 
@@ -780,11 +779,8 @@ pub fn composer(
         let frac = (len as f32 / 2000.0).clamp(0.0, 1.0);
         ui.painter()
             .circle_filled(center, 10.0, theme.palette.bg_composer.0);
-        ui.painter().circle_stroke(
-            center,
-            8.5,
-            Stroke::new(2.0, theme.overlay(0.25)),
-        );
+        ui.painter()
+            .circle_stroke(center, 8.5, Stroke::new(2.0, theme.overlay(0.25)));
         ui.painter().text(
             center,
             Align2::CENTER_CENTER,

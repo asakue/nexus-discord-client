@@ -98,17 +98,12 @@ impl<'a> Pen<'a> {
             .add(Shape::line(self.pts(points), self.stroke(1.8)));
     }
 
-    fn closed(&self, points: &[(f32, f32)]) {
-        let mut pts = self.pts(points);
-        if let Some(first) = pts.first().copied() {
-            pts.push(first);
-        }
-        self.painter.add(Shape::line(pts, self.stroke(1.8)));
-    }
-
     fn fill(&self, points: &[(f32, f32)]) {
-        self.painter
-            .add(Shape::convex_polygon(self.pts(points), self.color, Stroke::NONE));
+        self.painter.add(Shape::convex_polygon(
+            self.pts(points),
+            self.color,
+            Stroke::NONE,
+        ));
     }
 
     fn circle(&self, c: (f32, f32), r: f32) {
@@ -145,18 +140,6 @@ impl<'a> Pen<'a> {
             self.stroke(1.8),
             egui::StrokeKind::Inside,
         );
-    }
-
-    fn rrect_fill(&self, x: f32, y: f32, w: f32, h: f32, radius: f32) {
-        let rect = Rect::from_min_size(self.pos(x, y), Vec2::new(w * self.s, h * self.s));
-        self.painter
-            .rect_filled(rect, CornerRadius::same((radius * self.s) as u8), self.color);
-    }
-
-    fn text(&self, text: &str, size: f32, font: eframe::egui::FontId) {
-        self.painter
-            .text(self.pos(12.0, 12.0), egui::Align2::CENTER_CENTER, text, font, self.color);
-        let _ = size;
     }
 }
 
@@ -278,11 +261,7 @@ pub fn draw(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
             p.arc((11.7, 12.8), 3.2, 25.0, 155.0);
         }
         Icon::Reply => {
-            p.poly(&[
-                (9.0, 6.4),
-                (4.2, 10.6),
-                (9.0, 14.8),
-            ]);
+            p.poly(&[(9.0, 6.4), (4.2, 10.6), (9.0, 14.8)]);
             p.poly(&[(4.2, 10.6), (14.6, 10.6)]);
             p.arc((15.0, 14.4), 4.0, 270.0, 360.0);
             p.poly(&[(19.0, 14.4), (19.0, 18.0)]);
@@ -394,7 +373,13 @@ pub fn draw(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
         Icon::Stage => {
             p.poly(&[(4.2, 19.4), (19.8, 19.4)]);
             p.circle((12.0, 7.4), 2.8);
-            p.poly(&[(7.0, 19.4), (7.0, 14.0), (12.0, 11.6), (17.0, 14.0), (17.0, 19.4)]);
+            p.poly(&[
+                (7.0, 19.4),
+                (7.0, 14.0),
+                (12.0, 11.6),
+                (17.0, 14.0),
+                (17.0, 19.4),
+            ]);
         }
         Icon::Minimize => {
             p.line((5.0, 12.0), (19.0, 12.0));

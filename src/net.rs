@@ -7,7 +7,7 @@
 use nexus_core::auth::{AuthClient, LoginOutcome, QrEvent, QrSession};
 use nexus_core::browser_login::BrowserSession;
 use nexus_core::gateway::{self, GatewayCommand, GatewayConfig, GatewayHandle};
-use nexus_core::models::{self, Event, VoiceState, VoiceServerUpdate};
+use nexus_core::models::{self, Event, VoiceServerUpdate, VoiceState};
 use nexus_core::voice::{self, VoiceCredentials};
 use nexus_core::{Id, Rest};
 use nexus_ui::bridge::LoginChallenge;
@@ -126,7 +126,9 @@ impl Net {
         let rest = match Rest::new(token) {
             Ok(rest) => rest,
             Err(e) => {
-                self.emit(UiEvent::LoginFailed(format!("could not build the client: {e}")));
+                self.emit(UiEvent::LoginFailed(format!(
+                    "could not build the client: {e}"
+                )));
                 return;
             }
         };
@@ -155,7 +157,9 @@ impl Net {
         let url = match rest.get_gateway().await {
             Ok(url) => url,
             Err(e) => {
-                self.emit(UiEvent::LoginFailed(format!("gateway discovery failed: {e}")));
+                self.emit(UiEvent::LoginFailed(format!(
+                    "gateway discovery failed: {e}"
+                )));
                 return;
             }
         };
@@ -202,9 +206,8 @@ impl Net {
             LoginOutcome::Captcha(_) => {
                 self.emit(UiEvent::LoginChallenge(LoginChallenge::Captcha {
                     service: "hCaptcha".into(),
-                    message:
-                        "Discord wants a captcha solved before it will check the password."
-                            .into(),
+                    message: "Discord wants a captcha solved before it will check the password."
+                        .into(),
                 }));
             }
             LoginOutcome::Verification { message } => {
@@ -517,7 +520,9 @@ impl Net {
             }
             UiCommand::SetStatus { status, activity } => {
                 if let Some(gateway) = &self.gateway {
-                    let _ = gateway.commands.send(GatewayCommand::UpdatePresence { status, activity });
+                    let _ = gateway
+                        .commands
+                        .send(GatewayCommand::UpdatePresence { status, activity });
                 }
             }
             UiCommand::SetSelfMute { guild, mute, deaf } => {
@@ -545,7 +550,9 @@ impl Net {
                     if let Some(rest) = &self.rest {
                         match rest.guilds().await {
                             Ok(mut guilds) => {
-                                guilds.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+                                guilds.sort_by(|a, b| {
+                                    a.name.to_lowercase().cmp(&b.name.to_lowercase())
+                                });
                                 info!(count = guilds.len(), "guilds loaded");
                                 self.emit(UiEvent::Guilds(guilds));
                             }
@@ -574,9 +581,11 @@ impl Net {
 
     /// Both halves of the voice handshake are in: perform it off-thread.
     async fn try_voice(&mut self) {
-        let (Some((guild_id, _channel)), Some(state), Some(server)) =
-            (self.pending_voice, self.voice_state.clone(), self.voice_server.clone())
-        else {
+        let (Some((guild_id, _channel)), Some(state), Some(server)) = (
+            self.pending_voice,
+            self.voice_state.clone(),
+            self.voice_server.clone(),
+        ) else {
             return;
         };
         let Some(me) = self.me.clone() else { return };
@@ -603,7 +612,10 @@ impl Net {
         std::thread::Builder::new()
             .name("nexus-voice-handshake".into())
             .spawn(move || {
-                let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                let runtime = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
                     Ok(rt) => rt,
                     Err(e) => {
                         let _ = evt.send(UiEvent::VoiceFailed(e.to_string()));

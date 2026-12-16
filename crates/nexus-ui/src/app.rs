@@ -2,10 +2,10 @@
 
 use crate::bridge::{LoginChallenge, UiCommand, UiEvent};
 use crate::chat::{self, MessageListState};
-use crate::panels::VoiceBarState;
-use crate::ui as discord;
 use crate::prefs::Prefs;
 use crate::theme::{self, Theme, ThemeManager};
+use crate::ui as discord;
+use crate::voicebar::VoiceBarState;
 use crate::widgets;
 use eframe::egui::{self, Color32, RichText, Stroke, Ui};
 use nexus_audio::{AudioEngine, EngineConfig};
@@ -405,10 +405,8 @@ impl NexusApp {
                     self.selected_channel = None;
                 }
             }
-            Event::Ready(ready) => {
-                if self.me.is_none() {
-                    self.me = Some(ready.user);
-                }
+            Event::Ready(ready) if self.me.is_none() => {
+                self.me = Some(ready.user);
             }
             _ => {}
         }
@@ -418,7 +416,12 @@ impl NexusApp {
         self.selected_channel = Some(channel);
         self.reply_to = None;
         self.mark_read(channel);
-        if self.messages.get(&channel).map(|m| m.is_empty()).unwrap_or(true) {
+        if self
+            .messages
+            .get(&channel)
+            .map(|m| m.is_empty())
+            .unwrap_or(true)
+        {
             let _ = self.cmd_tx.send(UiCommand::FetchMessages {
                 channel,
                 before: None,
@@ -437,9 +440,7 @@ impl NexusApp {
             .and_then(|c| c.last_message_id)
             .map(|id| id.0);
         if let Some(id) = last {
-            self.prefs
-                .read_marks
-                .insert(channel.0.to_string(), id);
+            self.prefs.read_marks.insert(channel.0.to_string(), id);
         }
     }
 
@@ -964,7 +965,10 @@ impl NexusApp {
         let member_key = self.selected_channel.map(|channel| {
             (
                 channel,
-                self.messages.get(&channel).map(|list| list.len()).unwrap_or(0),
+                self.messages
+                    .get(&channel)
+                    .map(|list| list.len())
+                    .unwrap_or(0),
             )
         });
         let participants = match (member_key, &self.participants) {
@@ -976,7 +980,8 @@ impl NexusApp {
             _ => {
                 let mut list: Vec<discord::members::Member> = Vec::new();
                 let mut seen: HashSet<Id> = HashSet::new();
-                if let Some(messages) = self.selected_channel.and_then(|id| self.messages.get(&id)) {
+                if let Some(messages) = self.selected_channel.and_then(|id| self.messages.get(&id))
+                {
                     for message in messages.iter().rev() {
                         if seen.insert(message.author.id) {
                             list.push(discord::members::Member {
@@ -1015,7 +1020,10 @@ impl NexusApp {
         // Unread markers for the rail.
         let mut rail_unread: HashMap<Id, u32> = HashMap::new();
         for (guild, channels) in &self.channels {
-            if channels.iter().any(|channel| self.unread.contains(&channel.id)) {
+            if channels
+                .iter()
+                .any(|channel| self.unread.contains(&channel.id))
+            {
                 rail_unread.insert(*guild, 1);
             }
         }
@@ -1067,8 +1075,9 @@ impl NexusApp {
                             Some(guild_id) => {
                                 self.selected_guild = Some(guild_id);
                                 self.selected_channel = None;
-                                let _ =
-                                    self.cmd_tx.send(UiCommand::FetchChannels { guild: guild_id });
+                                let _ = self
+                                    .cmd_tx
+                                    .send(UiCommand::FetchChannels { guild: guild_id });
                             }
                         }
                     }
@@ -1143,9 +1152,10 @@ impl NexusApp {
                     if let Some(guild_id) = self.selected_guild {
                         self.voice_pending = Some((guild_id, id));
                         self.toast("Подключаюсь к голосовому каналу…");
-                        let _ = self
-                            .cmd_tx
-                            .send(UiCommand::JoinVoice { guild: guild_id, channel: id });
+                        let _ = self.cmd_tx.send(UiCommand::JoinVoice {
+                            guild: guild_id,
+                            channel: id,
+                        });
                     }
                 }
                 if action.friends {
@@ -1182,8 +1192,7 @@ impl NexusApp {
                         );
                         if action.leave_voice {
                             if let Some(guild_id) = self.voice.guild {
-                                let _ =
-                                    self.cmd_tx.send(UiCommand::LeaveVoice { guild: guild_id });
+                                let _ = self.cmd_tx.send(UiCommand::LeaveVoice { guild: guild_id });
                             }
                             self.voice.connected = false;
                             self.engine.disconnect_voice();
@@ -1231,171 +1240,173 @@ impl NexusApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
-            ui.painter().rect_filled(
-                ui.available_rect_before_wrap(),
-                egui::CornerRadius::ZERO,
-                theme.palette.bg_chat.0,
-            );
-            let Some(channel) = self.current_channel() else {
-                ui.centered_and_justified(|ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            egui::RichText::new("Нет выбранного канала")
-                                .font(discord::bold(20.0))
-                                .color(theme.palette.text.0),
-                        );
-                        ui.add_space(4.0);
-                        ui.label(
-                            egui::RichText::new("Выберите канал слева, чтобы начать")
-                                .size(14.0)
-                                .color(theme.palette.text_muted.0),
-                        );
+                ui.painter().rect_filled(
+                    ui.available_rect_before_wrap(),
+                    egui::CornerRadius::ZERO,
+                    theme.palette.bg_chat.0,
+                );
+                let Some(channel) = self.current_channel() else {
+                    ui.centered_and_justified(|ui| {
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                egui::RichText::new("Нет выбранного канала")
+                                    .font(discord::bold(20.0))
+                                    .color(theme.palette.text.0),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new("Выберите канал слева, чтобы начать")
+                                    .size(14.0)
+                                    .color(theme.palette.text_muted.0),
+                            );
+                        });
                     });
-                });
-                return;
-            };
+                    return;
+                };
 
-            let member_count = participants.len() as u32;
-            // Manual split: header on top, composer at the bottom, messages
-            // in between. Nested panels inside the central area are fragile.
-            let full = ui.available_rect_before_wrap();
-            let header_h = m.header_height.min(full.height() * 0.4);
-            let header_rect = egui::Rect::from_min_size(
-                full.min,
-                egui::vec2(full.width(), header_h),
-            );
-            let composer_h = if self.reply_to.is_some() { 82.0 } else { 62.0 };
-            let composer_rect = egui::Rect::from_min_max(
-                egui::pos2(full.min.x, full.max.y - composer_h),
-                full.max,
-            );
-            let body_rect = egui::Rect::from_min_max(
-                egui::pos2(full.min.x, full.min.y + header_h),
-                egui::pos2(full.max.x, full.max.y - composer_h),
-            );
+                let member_count = participants.len() as u32;
+                // Manual split: header on top, composer at the bottom, messages
+                // in between. Nested panels inside the central area are fragile.
+                let full = ui.available_rect_before_wrap();
+                let header_h = m.header_height.min(full.height() * 0.4);
+                let header_rect =
+                    egui::Rect::from_min_size(full.min, egui::vec2(full.width(), header_h));
+                let composer_h = if self.reply_to.is_some() { 82.0 } else { 62.0 };
+                let composer_rect = egui::Rect::from_min_max(
+                    egui::pos2(full.min.x, full.max.y - composer_h),
+                    full.max,
+                );
+                let body_rect = egui::Rect::from_min_max(
+                    egui::pos2(full.min.x, full.min.y + header_h),
+                    egui::pos2(full.max.x, full.max.y - composer_h),
+                );
 
-            let channel_label = channel.label();
-            let channel_id = channel.id;
+                let channel_label = channel.label();
+                let channel_id = channel.id;
 
-            {
-                let mut header_ui = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(header_rect)
-                        .layout(egui::Layout::top_down(egui::Align::Min)),
-                );
-                let header = discord::chat::channel_header(
-                    &mut header_ui,
-                    &theme,
-                    &channel,
-                    member_count,
-                    self.show_members,
-                );
-                if header.toggle_members {
-                    toggle_members = true;
-                }
-                if header.focus_search {
-                    self.toast("Поиск по сообщениям появится позже");
-                }
-            }
-
-            {
-                let mut composer_ui = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(composer_rect)
-                        .layout(egui::Layout::top_down(egui::Align::Min)),
-                );
-                composer_ui.add_space(6.0);
-                composer_ui.horizontal(|ui| {
-                    ui.add_space(m.padding_chat);
-                    ui.vertical(|ui| {
-                        ui.set_width((ui.available_width() - m.padding_chat).max(80.0));
-                let action = discord::chat::composer(
-                    ui,
-                    &theme,
-                    &mut self.composer,
-                    &format!("#{channel_label}"),
-                    self.reply_to.as_ref(),
-                );
-                if action.send {
-                    self.send_message();
-                }
-                if action.typing && self.last_typing_sent.elapsed() > Duration::from_secs(4) {
-                    self.last_typing_sent = Instant::now();
-                    let _ = self.cmd_tx.send(UiCommand::Typing { channel: channel_id });
-                }
-                if action.cancel_reply {
-                    self.reply_to = None;
-                }
-                    });
-                });
-            }
-
-            let prev = *self.list_state.last_count.get(&channel_id).unwrap_or(&0);
-            let len = self
-                .messages
-                .get(&channel_id)
-                .map(|list| list.len())
-                .unwrap_or(0);
-            let grow = len > prev || (len > 0 && (prev == 0 || self.list_state.scroll_to_bottom));
-            self.list_state.last_count.insert(channel_id, len);
-            self.list_state.scroll_to_bottom = false;
-            let typing = self.typing.get(&channel_id).cloned().unwrap_or_default();
-
-            let (reply, load_more) = {
-                let mut body_ui = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(body_rect)
-                        .layout(egui::Layout::top_down(egui::Align::Min)),
-                );
-                body_ui.set_clip_rect(body_rect);
-                let empty: Vec<Message> = Vec::new();
-                let all = self.messages.get(&channel_id).unwrap_or(&empty);
-                // Long histories are laid out entirely by egui, so only the
-                // newest page is drawn; older pages come back with "Загрузить ещё".
-                let start = all.len().saturating_sub(200);
-                let messages = &all[start..];
-                let action = discord::chat::messages(
-                    &mut body_ui,
-                    &theme,
-                    self.me.as_ref(),
-                    messages,
-                    &typing,
-                    grow,
-                    self.prefs.ui.show_avatars,
-                    self.prefs.ui.show_timestamps,
-                    self.prefs.ui.show_hover_toolbar,
-                );
-                if body_ui.min_rect().right() > body_rect.right() + 1.0 {
-                    tracing::warn!(
-                        used = body_ui.min_rect().right(),
-                        limit = body_rect.right(),
-                        "chat content overflows the message column"
+                {
+                    let mut header_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(header_rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
                     );
+                    let header = discord::chat::channel_header(
+                        &mut header_ui,
+                        &theme,
+                        &channel,
+                        member_count,
+                        self.show_members,
+                    );
+                    if header.toggle_members {
+                        toggle_members = true;
+                    }
+                    if header.focus_search {
+                        self.toast("Поиск по сообщениям появится позже");
+                    }
                 }
-                (action.reply, action.load_more)
-            };
-            if let Some(message) = reply {
-                self.reply_to = Some(message);
-            }
-            if load_more {
-                let before = self
+
+                {
+                    let mut composer_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(composer_rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    composer_ui.add_space(6.0);
+                    composer_ui.horizontal(|ui| {
+                        ui.add_space(m.padding_chat);
+                        ui.vertical(|ui| {
+                            ui.set_width((ui.available_width() - m.padding_chat).max(80.0));
+                            let action = discord::chat::composer(
+                                ui,
+                                &theme,
+                                &mut self.composer,
+                                &format!("#{channel_label}"),
+                                self.reply_to.as_ref(),
+                            );
+                            if action.send {
+                                self.send_message();
+                            }
+                            if action.typing
+                                && self.last_typing_sent.elapsed() > Duration::from_secs(4)
+                            {
+                                self.last_typing_sent = Instant::now();
+                                let _ = self.cmd_tx.send(UiCommand::Typing {
+                                    channel: channel_id,
+                                });
+                            }
+                            if action.cancel_reply {
+                                self.reply_to = None;
+                            }
+                        });
+                    });
+                }
+
+                let prev = *self.list_state.last_count.get(&channel_id).unwrap_or(&0);
+                let len = self
                     .messages
                     .get(&channel_id)
-                    .and_then(|list| list.first())
-                    .map(|m| m.id);
-                let _ = self.cmd_tx.send(UiCommand::FetchMessages {
-                    channel: channel_id,
-                    before,
-                });
-            }
-        });
+                    .map(|list| list.len())
+                    .unwrap_or(0);
+                let grow =
+                    len > prev || (len > 0 && (prev == 0 || self.list_state.scroll_to_bottom));
+                self.list_state.last_count.insert(channel_id, len);
+                self.list_state.scroll_to_bottom = false;
+                let typing = self.typing.get(&channel_id).cloned().unwrap_or_default();
+
+                let (reply, load_more) = {
+                    let mut body_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(body_rect)
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    body_ui.set_clip_rect(body_rect);
+                    let empty: Vec<Message> = Vec::new();
+                    let all = self.messages.get(&channel_id).unwrap_or(&empty);
+                    // Long histories are laid out entirely by egui, so only the
+                    // newest page is drawn; older pages come back with "Загрузить ещё".
+                    let start = all.len().saturating_sub(200);
+                    let messages = &all[start..];
+                    let action = discord::chat::messages(
+                        &mut body_ui,
+                        &theme,
+                        self.me.as_ref(),
+                        messages,
+                        &typing,
+                        grow,
+                        self.prefs.ui.show_avatars,
+                        self.prefs.ui.show_timestamps,
+                        self.prefs.ui.show_hover_toolbar,
+                    );
+                    if body_ui.min_rect().right() > body_rect.right() + 1.0 {
+                        tracing::warn!(
+                            used = body_ui.min_rect().right(),
+                            limit = body_rect.right(),
+                            "chat content overflows the message column"
+                        );
+                    }
+                    (action.reply, action.load_more)
+                };
+                if let Some(message) = reply {
+                    self.reply_to = Some(message);
+                }
+                if load_more {
+                    let before = self
+                        .messages
+                        .get(&channel_id)
+                        .and_then(|list| list.first())
+                        .map(|m| m.id);
+                    let _ = self.cmd_tx.send(UiCommand::FetchMessages {
+                        channel: channel_id,
+                        before,
+                    });
+                }
+            });
 
         if toggle_members {
             self.show_members = !self.show_members;
             self.prefs.show_members = self.show_members;
         }
     }
-
 }
 
 impl eframe::App for NexusApp {
@@ -1411,8 +1422,7 @@ impl eframe::App for NexusApp {
                 .show(ui, |ui| discord::titlebar::titlebar(ui, &theme))
                 .inner;
             if chrome.close {
-                ui.ctx()
-                    .send_viewport_cmd(egui::ViewportCommand::Close);
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
             }
             discord::titlebar::edge_resize(ui.ctx());
         }
@@ -1507,8 +1517,7 @@ impl eframe::App for NexusApp {
         } else {
             250
         };
-        ui.ctx()
-            .request_repaint_after(Duration::from_millis(delay));
+        ui.ctx().request_repaint_after(Duration::from_millis(delay));
 
         if self.last_save.elapsed() > Duration::from_secs(30) {
             self.last_save = Instant::now();

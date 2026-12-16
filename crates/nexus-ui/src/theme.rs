@@ -14,8 +14,6 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// A colour written as `"#rrggbb"`, `"#rrggbbaa"`, or `[r, g, b]` in TOML.
-
 /// Multiply a colour's channels (0.5 = half as bright).
 fn shade(c: Color, f: f32) -> Color {
     let [r, g, b, a] = c.0.to_array();
@@ -365,7 +363,6 @@ pub struct Theme {
     pub effects: Effects,
 }
 
-
 impl Theme {
     /// Fill the surface tokens that a theme file never mentioned.
     ///
@@ -382,43 +379,143 @@ impl Theme {
         let panel = p.bg_panel;
         let text = p.text;
 
-        let mut fill = |token: &mut Color, default: Color, value: Color| {
+        let fill = |token: &mut Color, default: Color, value: Color| {
             if *token == default {
                 *token = value;
             }
         };
 
-        let rail = if dark { shade(panel, 0.86) } else { shade(panel, 0.97) };
+        let rail = if dark {
+            shade(panel, 0.86)
+        } else {
+            shade(panel, 0.97)
+        };
         fill(&mut p.bg_rail, base.bg_rail, rail);
         fill(&mut p.bg_sidebar, base.bg_sidebar, panel);
         fill(&mut p.bg_chat, base.bg_chat, bg);
         fill(&mut p.bg_header, base.bg_header, bg);
-        let composer = if dark { mix(bg, text, 0.07) } else { shade(bg, 0.94) };
+        let composer = if dark {
+            mix(bg, text, 0.07)
+        } else {
+            shade(bg, 0.94)
+        };
         fill(&mut p.bg_composer, base.bg_composer, composer);
-        let user_panel = if dark { shade(panel, 0.93) } else { shade(panel, 0.97) };
+        let user_panel = if dark {
+            shade(panel, 0.93)
+        } else {
+            shade(panel, 0.97)
+        };
         fill(&mut p.bg_user_panel, base.bg_user_panel, user_panel);
-        let divider = if dark { mix(bg, text, 0.09) } else { shade(bg, 0.88) };
+        let divider = if dark {
+            mix(bg, text, 0.09)
+        } else {
+            shade(bg, 0.88)
+        };
         fill(&mut p.divider, base.divider, divider);
-        fill(&mut p.scrollbar, base.scrollbar, if dark { panel } else { shade(bg, 0.86) });
+        fill(
+            &mut p.scrollbar,
+            base.scrollbar,
+            if dark { panel } else { shade(bg, 0.86) },
+        );
         fill(&mut p.bg_elevated, base.bg_elevated, bg);
-        fill(&mut p.bg_input, base.bg_input, if dark { shade(panel, 0.88) } else { shade(bg, 0.93) });
-        fill(&mut p.hover, base.hover, if dark { mix(panel, text, 0.08) } else { shade(bg, 0.94) });
-        fill(&mut p.active, base.active, if dark { mix(panel, text, 0.14) } else { shade(bg, 0.88) });
-        fill(&mut p.selection, base.selection, if dark { mix(panel, text, 0.14) } else { shade(bg, 0.88) });
+        fill(
+            &mut p.bg_input,
+            base.bg_input,
+            if dark {
+                shade(panel, 0.88)
+            } else {
+                shade(bg, 0.93)
+            },
+        );
+        fill(
+            &mut p.hover,
+            base.hover,
+            if dark {
+                mix(panel, text, 0.08)
+            } else {
+                shade(bg, 0.94)
+            },
+        );
+        fill(
+            &mut p.active,
+            base.active,
+            if dark {
+                mix(panel, text, 0.14)
+            } else {
+                shade(bg, 0.88)
+            },
+        );
+        fill(
+            &mut p.selection,
+            base.selection,
+            if dark {
+                mix(panel, text, 0.14)
+            } else {
+                shade(bg, 0.88)
+            },
+        );
         fill(&mut p.border, base.border, divider);
-        fill(&mut p.reaction, base.reaction, if dark { mix(bg, text, 0.03) } else { shade(bg, 0.94) });
-        fill(&mut p.reaction_me, base.reaction_me, mix(if dark { panel } else { bg }, p.accent, 0.18));
-        fill(&mut p.mention_bg, base.mention_bg, mix(if dark { panel } else { bg }, p.accent, 0.16));
-        fill(&mut p.shadow, base.shadow, if dark { Color::rgb(0, 0, 0) } else { Color::rgb(0x8a, 0x8f, 0x99) });
+        fill(
+            &mut p.reaction,
+            base.reaction,
+            if dark {
+                mix(bg, text, 0.03)
+            } else {
+                shade(bg, 0.94)
+            },
+        );
+        fill(
+            &mut p.reaction_me,
+            base.reaction_me,
+            mix(if dark { panel } else { bg }, p.accent, 0.18),
+        );
+        fill(
+            &mut p.mention_bg,
+            base.mention_bg,
+            mix(if dark { panel } else { bg }, p.accent, 0.16),
+        );
+        fill(
+            &mut p.shadow,
+            base.shadow,
+            if dark {
+                Color::rgb(0, 0, 0)
+            } else {
+                Color::rgb(0x8a, 0x8f, 0x99)
+            },
+        );
 
         if !dark {
             fill(&mut p.text, base.text, Color::rgb(0x31, 0x33, 0x38));
-            fill(&mut p.text_muted, base.text_muted, Color::rgb(0x4e, 0x50, 0x58));
-            fill(&mut p.text_faint, base.text_faint, Color::rgb(0x80, 0x84, 0x8e));
-            fill(&mut p.status_online, base.status_online, Color::rgb(0x24, 0x8f, 0x4d));
-            fill(&mut p.status_idle, base.status_idle, Color::rgb(0xc7, 0x8b, 0x1e));
-            fill(&mut p.status_dnd, base.status_dnd, Color::rgb(0xd8, 0x3c, 0x3f));
-            fill(&mut p.status_offline, base.status_offline, Color::rgb(0x80, 0x84, 0x8e));
+            fill(
+                &mut p.text_muted,
+                base.text_muted,
+                Color::rgb(0x4e, 0x50, 0x58),
+            );
+            fill(
+                &mut p.text_faint,
+                base.text_faint,
+                Color::rgb(0x80, 0x84, 0x8e),
+            );
+            fill(
+                &mut p.status_online,
+                base.status_online,
+                Color::rgb(0x24, 0x8f, 0x4d),
+            );
+            fill(
+                &mut p.status_idle,
+                base.status_idle,
+                Color::rgb(0xc7, 0x8b, 0x1e),
+            );
+            fill(
+                &mut p.status_dnd,
+                base.status_dnd,
+                Color::rgb(0xd8, 0x3c, 0x3f),
+            );
+            fill(
+                &mut p.status_offline,
+                base.status_offline,
+                Color::rgb(0x80, 0x84, 0x8e),
+            );
         }
     }
 }
@@ -579,15 +676,17 @@ impl Theme {
         let mut style = (*ctx.global_style()).clone();
         style.visuals = self.visuals();
         style.spacing.item_spacing = Vec2::new(self.metrics.spacing, self.metrics.spacing);
-        style.spacing.button_padding =
-            Vec2::new(self.metrics.padding, self.metrics.padding * 0.55);
+        style.spacing.button_padding = Vec2::new(self.metrics.padding, self.metrics.padding * 0.55);
         style.spacing.interact_size.y = self.metrics.row_height.max(18.0);
         style.spacing.scroll.bar_width = 9.0;
         style.animation_time = if self.effects.animations { 0.12 } else { 0.0 };
 
         let m = &self.metrics;
         let mut text: BTreeMap<TextStyle, FontId> = BTreeMap::new();
-        text.insert(TextStyle::Body, FontId::new(m.font_body, FontFamily::Proportional));
+        text.insert(
+            TextStyle::Body,
+            FontId::new(m.font_body, FontFamily::Proportional),
+        );
         text.insert(
             TextStyle::Button,
             FontId::new(m.font_body, FontFamily::Proportional),
@@ -637,6 +736,10 @@ impl Theme {
 
 /// The six themes shipped with the client. Each one is a different design
 /// direction, not just a recolour.
+// The built-in palettes name every token explicitly, one per line: reading
+// them as a table is the point, so the struct-update form clippy prefers
+// would make them harder to compare against the Discord reference.
+#[allow(clippy::field_reassign_with_default)]
 pub fn builtin_themes() -> Vec<Theme> {
     let mut out = Vec::new();
 
@@ -906,6 +1009,7 @@ pub fn builtin_themes() -> Vec<Theme> {
 }
 
 /// Discord's layout metrics, shared by the reference themes.
+#[allow(clippy::field_reassign_with_default)]
 fn builtin_themes_ref_metrics() -> Metrics {
     let mut m = Metrics::default();
     m.radius = 8.0;
@@ -1012,7 +1116,10 @@ impl ThemeManager {
                     continue;
                 }
             }
-            match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|s| Theme::from_toml(&s)) {
+            match std::fs::read_to_string(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|s| Theme::from_toml(&s))
+            {
                 Ok(mut theme) => {
                     theme.builtin = false;
                     if theme.name.trim().is_empty() {
@@ -1026,7 +1133,8 @@ impl ThemeManager {
                         Some(idx) => {
                             let active_name = self.themes[self.active].name.clone();
                             self.themes[idx] = theme;
-                            if let Some(i) = self.themes.iter().position(|t| t.name == active_name) {
+                            if let Some(i) = self.themes.iter().position(|t| t.name == active_name)
+                            {
                                 self.active = i;
                             }
                         }
@@ -1088,10 +1196,11 @@ fn slug(name: &str) -> String {
     for c in name.chars() {
         if c.is_ascii_alphanumeric() {
             out.push(c.to_ascii_lowercase());
-        } else if c.is_whitespace() || c == '-' || c == '_' {
-            if !out.ends_with('-') && !out.is_empty() {
-                out.push('-');
-            }
+        } else if (c.is_whitespace() || c == '-' || c == '_')
+            && !out.ends_with('-')
+            && !out.is_empty()
+        {
+            out.push('-');
         }
     }
     out.trim_matches('-').to_string()
@@ -1141,7 +1250,11 @@ pub fn theme_preview_list(themes: &[Theme]) -> Vec<(String, String, [Color32; 5]
         .map(|t| {
             (
                 t.name.clone(),
-                if t.dark { "dark".to_string() } else { "light".to_string() },
+                if t.dark {
+                    "dark".to_string()
+                } else {
+                    "light".to_string()
+                },
                 t.swatches(),
             )
         })
@@ -1158,7 +1271,11 @@ mod tests {
         assert!(themes.len() >= 6);
         for (i, a) in themes.iter().enumerate() {
             for b in themes.iter().skip(i + 1) {
-                assert_ne!(a.palette.bg, b.palette.bg, "{} and {} share a background", a.name, b.name);
+                assert_ne!(
+                    a.palette.bg, b.palette.bg,
+                    "{} and {} share a background",
+                    a.name, b.name
+                );
             }
         }
     }
@@ -1203,13 +1320,16 @@ accent = "#ff0000"
 
     #[test]
     fn colour_formats() {
-        assert_eq!(parse_hex("#1a1b26"), Some(Color32::from_rgb(0x1a, 0x1b, 0x26)));
-        assert_eq!(parse_hex("1a1b26"), Some(Color32::from_rgb(0x1a, 0x1b, 0x26)));
-        assert_eq!(parse_hex("#fff"), Some(Color32::from_rgb(255, 255, 255)));
         assert_eq!(
-            Color::rgb(1, 2, 3).hex(),
-            "#010203".to_string()
+            parse_hex("#1a1b26"),
+            Some(Color32::from_rgb(0x1a, 0x1b, 0x26))
         );
+        assert_eq!(
+            parse_hex("1a1b26"),
+            Some(Color32::from_rgb(0x1a, 0x1b, 0x26))
+        );
+        assert_eq!(parse_hex("#fff"), Some(Color32::from_rgb(255, 255, 255)));
+        assert_eq!(Color::rgb(1, 2, 3).hex(), "#010203".to_string());
         assert!(parse_hex("zzz").is_none());
     }
 
@@ -1226,7 +1346,11 @@ accent = "#ff0000"
         .unwrap();
         manager.reload();
         assert!(manager.themes.len() > before);
-        let custom = manager.themes.iter().find(|t| t.name == "Custom").expect("loaded");
+        let custom = manager
+            .themes
+            .iter()
+            .find(|t| t.name == "Custom")
+            .expect("loaded");
         assert_eq!(custom.palette.accent, Color::rgb(0x12, 0x34, 0x56));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1247,7 +1371,10 @@ mod reload_tests {
 
         let mut manager = ThemeManager::new(dir.clone());
         manager.select_by_name("Live");
-        assert_eq!(manager.active_theme().palette.accent, Color::rgb(0x11, 0x11, 0x11));
+        assert_eq!(
+            manager.active_theme().palette.accent,
+            Color::rgb(0x11, 0x11, 0x11)
+        );
 
         sleep(std::time::Duration::from_millis(1100));
         std::fs::write(&path, "name = \"Live\"\n[palette]\naccent = \"#00ff00\"\n").unwrap();

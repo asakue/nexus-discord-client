@@ -5,6 +5,7 @@ use crate::ids::Id;
 use crate::models::{self, ConnectionStatus, Event};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message as WsMsg;
@@ -95,10 +96,18 @@ pub fn spawn(cfg: GatewayConfig) -> GatewayHandle {
     }
 }
 
-async fn run(cfg: GatewayConfig, events: mpsc::UnboundedSender<Event>, mut cmd_rx: mpsc::UnboundedReceiver<GatewayCommand>) {
+async fn run(
+    cfg: GatewayConfig,
+    events: mpsc::UnboundedSender<Event>,
+    mut cmd_rx: mpsc::UnboundedReceiver<GatewayCommand>,
+) {
     let mut session = Session::default();
     let mut attempt: u32 = 0;
-    let mut status = cfg.status.clone();
+    let status = cfg.status.clone();
+    // Commands that arrived while no socket was up. They are replayed as soon as
+    // the next session is identified, so a mute or a join is never lost to a
+    // reconnect.
+    let mut pending: VecDeque<GatewayCommand> = VecDeque::new();
 
     loop {
         let _ = events.send(Event::Status(if attempt == 0 {
@@ -110,7 +119,26 @@ async fn run(cfg: GatewayConfig, events: mpsc::UnboundedSender<Event>, mut cmd_r
             }
         }));
 
-        match run_session(&cfg, &events, &mut cmd_rx, &mut session, &status).await {
+        // Everything queued during the backoff is handled before the socket is
+        // opened, so a shutdown does not wait for a connect timeout.
+        while let Ok(command) = cmd_rx.try_recv() {
+            if matches!(command, GatewayCommand::Shutdown) {
+                let _ = events.send(Event::Status(ConnectionStatus::Closed("shutdown".into())));
+                return;
+            }
+            pending.push_back(command);
+        }
+
+        match run_session(
+            &cfg,
+            &events,
+            &mut cmd_rx,
+            &mut pending,
+            &mut session,
+            &status,
+        )
+        .await
+        {
             Ok(Disposition::Fatal(reason)) => {
                 error!(%reason, "gateway fatal");
                 let _ = events.send(Event::Status(ConnectionStatus::Closed(reason)));
@@ -132,7 +160,10 @@ async fn run(cfg: GatewayConfig, events: mpsc::UnboundedSender<Event>, mut cmd_r
                     reason,
                 }));
                 let backoff = (250u64 << attempt.min(5)).min(30_000);
-                tokio::time::sleep(Duration::from_millis(backoff + rand::random::<u64>() % 1000)).await;
+                tokio::time::sleep(Duration::from_millis(
+                    backoff + rand::random::<u64>() % 1000,
+                ))
+                .await;
             }
             Err(e) => {
                 attempt += 1;
@@ -146,10 +177,20 @@ async fn run(cfg: GatewayConfig, events: mpsc::UnboundedSender<Event>, mut cmd_r
                 tokio::time::sleep(Duration::from_millis(backoff)).await;
             }
         }
+    }
+}
 
-        status = match cmd_rx.try_recv() {
-            _ => status,
-        };
+/// Take a command that was queued while the socket was down before waiting for
+/// a fresh one. Dropping or cancelling the returned future loses nothing,
+/// because a queued command is popped synchronously and `recv` itself is
+/// cancel-safe.
+async fn next_command(
+    pending: &mut VecDeque<GatewayCommand>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<GatewayCommand>,
+) -> Option<GatewayCommand> {
+    match pending.pop_front() {
+        Some(command) => Some(command),
+        None => cmd_rx.recv().await,
     }
 }
 
@@ -157,6 +198,7 @@ async fn run_session(
     cfg: &GatewayConfig,
     events: &mpsc::UnboundedSender<Event>,
     cmd_rx: &mut mpsc::UnboundedReceiver<GatewayCommand>,
+    pending: &mut VecDeque<GatewayCommand>,
     session: &mut Session,
     status: &str,
 ) -> Result<Disposition> {
@@ -185,7 +227,9 @@ async fn run_session(
                 return Err(Error::GatewayClosed("socket closed before hello".into()));
             };
             let frame = frame.map_err(|e| Error::Ws(e.to_string()))?;
-            let Some(text) = frame_text(&frame) else { continue };
+            let Some(text) = frame_text(&frame) else {
+                continue;
+            };
             let value: Value = serde_json::from_str(&text)?;
             match value.get("op").and_then(|o| o.as_u64()) {
                 Some(10) => {
@@ -216,7 +260,7 @@ async fn run_session(
                 "seq": session.seq,
             }
         });
-        write.send(WsMsg::Text(payload.to_string().into())).await?;
+        write.send(WsMsg::Text(payload.to_string())).await?;
     } else {
         let _ = events.send(Event::Status(ConnectionStatus::Identifying));
         let payload = json!({
@@ -249,7 +293,7 @@ async fn run_session(
                 "compress": false,
             }
         });
-        write.send(WsMsg::Text(payload.to_string().into())).await?;
+        write.send(WsMsg::Text(payload.to_string())).await?;
     }
 
     // --- jitter the first heartbeat -------------------------------------
@@ -265,7 +309,7 @@ async fn run_session(
         tokio::select! {
             biased;
 
-            cmd = cmd_rx.recv() => {
+            cmd = next_command(pending, cmd_rx) => {
                 match cmd {
                     None | Some(GatewayCommand::Shutdown) => {
                         let _ = write.send(WsMsg::Close(None)).await;
@@ -285,7 +329,7 @@ async fn run_session(
                                 "self_video": false,
                             }
                         });
-                        write.send(WsMsg::Text(payload.to_string().into())).await?;
+                        write.send(WsMsg::Text(payload.to_string())).await?;
                     }
                     Some(GatewayCommand::UpdatePresence { status, activity }) => {
                         let activities: Vec<Value> = activity
@@ -304,7 +348,7 @@ async fn run_session(
                                 "afk": false
                             }
                         });
-                        write.send(WsMsg::Text(payload.to_string().into())).await?;
+                        write.send(WsMsg::Text(payload.to_string())).await?;
                     }
                 }
             }
@@ -314,7 +358,7 @@ async fn run_session(
                     return Ok(Disposition::Reconnect("heartbeat was not acknowledged".into()));
                 }
                 let payload = json!({ "op": 1, "d": session.seq });
-                write.send(WsMsg::Text(payload.to_string().into())).await?;
+                write.send(WsMsg::Text(payload.to_string())).await?;
                 awaiting_ack = true;
             }
 
@@ -368,7 +412,7 @@ async fn run_session(
                     1 => {
                         // Server-requested heartbeat.
                         let payload = json!({ "op": 1, "d": session.seq });
-                        write.send(WsMsg::Text(payload.to_string().into())).await?;
+                        write.send(WsMsg::Text(payload.to_string())).await?;
                         awaiting_ack = true;
                     }
                     7 => return Ok(Disposition::Reconnect("server requested reconnect".into())),
@@ -416,19 +460,34 @@ fn translate(name: &str, data: &Value) -> Option<Event> {
     Some(match name {
         "GUILD_CREATE" => Event::GuildCreate(de!(models::Guild)),
         "GUILD_DELETE" => {
-            let id = data.get("id").and_then(|v| v.as_str()).unwrap_or("0").parse::<Id>().ok()?;
+            let id = data
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("0")
+                .parse::<Id>()
+                .ok()?;
             Event::GuildDelete(id)
         }
         "CHANNEL_CREATE" => Event::ChannelCreate(de!(models::Channel)),
         "CHANNEL_UPDATE" => Event::ChannelUpdate(de!(models::Channel)),
         "CHANNEL_DELETE" => {
-            let id = data.get("id").and_then(|v| v.as_str()).unwrap_or("0").parse::<Id>().ok()?;
+            let id = data
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("0")
+                .parse::<Id>()
+                .ok()?;
             Event::ChannelDelete(id)
         }
         "MESSAGE_CREATE" => Event::MessageCreate(de!(models::Message)),
         "MESSAGE_UPDATE" => Event::MessageUpdate(de!(models::Message)),
         "MESSAGE_DELETE" => {
-            let id = data.get("id").and_then(|v| v.as_str()).unwrap_or("0").parse::<Id>().ok()?;
+            let id = data
+                .get("id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("0")
+                .parse::<Id>()
+                .ok()?;
             let channel_id = data
                 .get("channel_id")
                 .and_then(|v| v.as_str())
@@ -445,4 +504,79 @@ fn translate(name: &str, data: &Value) -> Option<Event> {
             data: data.clone(),
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn presence(status: &str) -> GatewayCommand {
+        GatewayCommand::UpdatePresence {
+            status: status.into(),
+            activity: None,
+        }
+    }
+
+    fn label(command: &GatewayCommand) -> &'static str {
+        match command {
+            GatewayCommand::UpdatePresence { .. } => "presence",
+            GatewayCommand::UpdateVoiceState { .. } => "voice",
+            GatewayCommand::Reconnect => "reconnect",
+            GatewayCommand::Shutdown => "shutdown",
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_commands_survive_a_reconnect() {
+        // A command that arrived during the backoff must be handed to the next
+        // session instead of being drained and dropped.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut pending = VecDeque::new();
+        pending.push_back(presence("idle"));
+        tx.send(presence("dnd")).unwrap();
+
+        let first = next_command(&mut pending, &mut rx).await.unwrap();
+        let second = next_command(&mut pending, &mut rx).await.unwrap();
+
+        assert_eq!(label(&first), "presence");
+        match first {
+            GatewayCommand::UpdatePresence { status, .. } => assert_eq!(status, "idle"),
+            _ => unreachable!(),
+        }
+        match second {
+            GatewayCommand::UpdatePresence { status, .. } => assert_eq!(status, "dnd"),
+            _ => unreachable!(),
+        }
+        assert!(pending.is_empty(), "the backlog must be consumed in order");
+    }
+
+    #[tokio::test]
+    async fn a_queued_command_wins_over_the_channel() {
+        // The backlog is a strict priority queue: a mute that happened while the
+        // socket was down must be replayed before anything that arrives later.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut pending = VecDeque::new();
+        pending.push_back(GatewayCommand::Reconnect);
+        tx.send(presence("dnd")).unwrap();
+
+        let first = next_command(&mut pending, &mut rx).await.unwrap();
+        assert_eq!(label(&first), "reconnect");
+        assert!(pending.is_empty());
+
+        // The channel keeps its own command for the next turn.
+        let second = next_command(&mut pending, &mut rx).await.unwrap();
+        assert_eq!(label(&second), "presence");
+    }
+
+    #[tokio::test]
+    async fn an_empty_backlog_waits_for_the_channel() {
+        let (_tx, mut rx) = mpsc::unbounded_channel::<GatewayCommand>();
+        let mut pending = VecDeque::new();
+        let waited = tokio::time::timeout(
+            Duration::from_millis(5),
+            next_command(&mut pending, &mut rx),
+        )
+        .await;
+        assert!(waited.is_err(), "nothing queued means nothing returns yet");
+    }
 }

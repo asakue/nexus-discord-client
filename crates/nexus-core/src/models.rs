@@ -83,7 +83,7 @@ impl ChannelKind {
             4 => ChannelKind::Category,
             5 => ChannelKind::News,
             6 => ChannelKind::Store,
-            10 | 11 | 12 => ChannelKind::Thread,
+            10..=12 => ChannelKind::Thread,
             13 => ChannelKind::Stage,
             14 => ChannelKind::Directory,
             15 => ChannelKind::Forum,
@@ -276,7 +276,11 @@ pub struct Reaction {
 
 impl Reaction {
     pub fn glyph(&self) -> String {
-        let name = self.emoji.get("name").and_then(|v| v.as_str()).unwrap_or("?");
+        let name = self
+            .emoji
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("?");
         match self.emoji.get("id").and_then(|v| v.as_str()) {
             Some(_) => format!(":{name}:"),
             None => name.to_string(),
@@ -395,14 +399,20 @@ pub enum Event {
     ChannelDelete(Id),
     MessageCreate(Message),
     MessageUpdate(Message),
-    MessageDelete { id: Id, channel_id: Id },
+    MessageDelete {
+        id: Id,
+        channel_id: Id,
+    },
     TypingStart(TypingStart),
     VoiceStateUpdate(VoiceState),
     VoiceServerUpdate(VoiceServerUpdate),
     /// Connection state for the status bar.
     Status(ConnectionStatus),
     /// Anything we do not model yet, kept for debugging.
-    Raw { name: String, data: serde_json::Value },
+    Raw {
+        name: String,
+        data: serde_json::Value,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -11,10 +11,11 @@ fn get(url: &str) -> Option<String> {
     let rest = url.trim_start_matches("http://");
     let (host, path) = rest.split_once('/')?;
     let mut stream = std::net::TcpStream::connect(host).ok()?;
-    stream.set_read_timeout(Some(Duration::from_millis(1500))).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_millis(1500)))
+        .ok()?;
     let eol = format!("{}{}", (13u8) as char, (10u8) as char);
-    let request =
-        format!("GET /{path} HTTP/1.1{eol}Host: {host}{eol}Connection: close{eol}{eol}");
+    let request = format!("GET /{path} HTTP/1.1{eol}Host: {host}{eol}Connection: close{eol}{eol}");
     stream.write_all(request.as_bytes()).ok()?;
     let mut reader = BufReader::new(stream);
     let mut len = None;
@@ -84,7 +85,7 @@ return JSON.stringify({t:null})})()"#,
                 "params": { "expression": expression, "returnByValue": true, "awaitPromise": true }
             });
             ws.send(tokio_tungstenite::tungstenite::Message::Text(
-                payload.to_string().into(),
+                payload.to_string(),
             ))
             .await
             .unwrap();

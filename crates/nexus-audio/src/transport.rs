@@ -71,7 +71,11 @@ impl VoiceTransport {
 
     /// Send one encoded frame. `samples` advances the RTP timestamp.
     pub fn send(&mut self, payload: &[u8], samples: u32, audio_level: Option<u8>) -> Result<()> {
-        let level = if self.audio_level_ext { audio_level } else { None };
+        let level = if self.audio_level_ext {
+            audio_level
+        } else {
+            None
+        };
         let packet = self
             .crypto
             .encrypt(self.seq, self.timestamp, self.ssrc, level, payload)?;
@@ -97,7 +101,12 @@ impl VoiceTransport {
         let mut buf = [0u8; 2048];
         let (len, _from) = match self.socket.recv_from(&mut buf) {
             Ok(v) => v,
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
                 return Ok(None)
             }
             Err(e) => return Err(AudioError::Transport(format!("rtp recv: {e}"))),
@@ -156,6 +165,9 @@ mod tests {
         let header = RtpHeader::parse(&buf[..n]).unwrap();
         assert_eq!(header.sequence, 7);
         let receiver_crypto = VoiceCrypto::new(&key, CryptoMode::Normal);
-        assert_eq!(receiver_crypto.decrypt(&buf[..n]).unwrap(), b"frame-payload");
+        assert_eq!(
+            receiver_crypto.decrypt(&buf[..n]).unwrap(),
+            b"frame-payload"
+        );
     }
 }

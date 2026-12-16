@@ -24,7 +24,10 @@ fn main() {
                         println!("outcome: rejected ({code}): {message}")
                     }
                     LoginOutcome::Captcha(c) => {
-                        println!("outcome: captcha demanded by {} (sitekey {})", c.service, c.sitekey)
+                        println!(
+                            "outcome: captcha demanded by {} (sitekey {})",
+                            c.service, c.sitekey
+                        )
                     }
                     LoginOutcome::Verification { message } => {
                         println!("outcome: verification required: {message}")

@@ -6,10 +6,10 @@
 mod net;
 
 use clap::Parser;
-use std::sync::mpsc;
 use eframe::egui;
 use nexus_audio::{AudioEngine, DspConfig, EngineConfig, VoiceProcessor};
 use nexus_ui::{NexusApp, Prefs};
+use std::sync::mpsc;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -73,7 +73,7 @@ fn run_native_monitor() -> Result<Option<(f32, f32)>, String> {
         if dpi > 0.0 {
             return Ok(Some((w / dpi, h / dpi)));
         }
-        return Ok(Some((w, h)));
+        Ok(Some((w, h)))
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -173,11 +173,19 @@ fn run_selftest() -> Result<(), Box<dyn std::error::Error>> {
     let outputs = AudioEngine::output_devices();
     println!("input devices:  {}", inputs.len());
     for device in &inputs {
-        println!("  - {}{}", device.name, if device.is_default { "  (default)" } else { "" });
+        println!(
+            "  - {}{}",
+            device.name,
+            if device.is_default { "  (default)" } else { "" }
+        );
     }
     println!("output devices: {}", outputs.len());
     for device in &outputs {
-        println!("  - {}{}", device.name, if device.is_default { "  (default)" } else { "" });
+        println!(
+            "  - {}{}",
+            device.name,
+            if device.is_default { "  (default)" } else { "" }
+        );
     }
 
     // --- DSP chain on synthetic audio -------------------------------
@@ -196,7 +204,8 @@ fn run_selftest() -> Result<(), Box<dyn std::error::Error>> {
                 let voice = if speaking {
                     let mut sum = 0.0;
                     for h in 1..=7 {
-                        sum += (0.3 / h as f32) * (std::f32::consts::TAU * 140.0 * h as f32 * t).sin();
+                        sum +=
+                            (0.3 / h as f32) * (std::f32::consts::TAU * 140.0 * h as f32 * t).sin();
                     }
                     sum * 0.5
                 } else {
@@ -255,7 +264,11 @@ fn run_selftest() -> Result<(), Box<dyn std::error::Error>> {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             let stats = engine.last_stats();
-            println!("live input level: {:.1} dBFS, peak {:.3}", stats.input_db, engine.mic_peak());
+            println!(
+                "live input level: {:.1} dBFS, peak {:.3}",
+                stats.input_db,
+                engine.mic_peak()
+            );
         }
         Err(e) => {
             println!("audio devices unavailable ({e}) — DSP was still verified above");

@@ -38,12 +38,24 @@ struct LimiterState {
 
 /// Route-aware rate limiter. Discord buckets by method + path with ids collapsed
 /// into `:id` placeholders, which is exactly what `route_key` produces.
+///
+/// The state never needs `unwrap`: a poisoned mutex only means some other task
+/// panicked while holding it, and the bucket map is still perfectly readable.
 #[derive(Default)]
 pub struct RateLimiter {
     state: Mutex<LimiterState>,
 }
 
 impl RateLimiter {
+    /// Lock the bucket state, recovering from a poisoned mutex instead of
+    /// taking the whole client down with it.
+    fn state(&self) -> std::sync::MutexGuard<'_, LimiterState> {
+        self.state.lock().unwrap_or_else(|poisoned| {
+            tracing::warn!("rate limiter state was poisoned, recovering");
+            poisoned.into_inner()
+        })
+    }
+
     fn route_key(method: &Method, route: &str) -> String {
         let mut key = String::with_capacity(route.len() + 8);
         key.push_str(method.as_str());
@@ -66,7 +78,7 @@ impl RateLimiter {
     async fn acquire(&self, key: &str) {
         loop {
             let wait = {
-                let mut state = self.state.lock().unwrap();
+                let mut state = self.state();
                 let now = Instant::now();
                 if let Some(until) = state.global_until {
                     if now < until {
@@ -118,7 +130,7 @@ impl RateLimiter {
             .map(|v| v == "true")
             .unwrap_or(false);
 
-        let mut state = self.state.lock().unwrap();
+        let mut state = self.state();
         if global {
             let secs = reset_after.unwrap_or(Duration::from_secs(1));
             state.global_until = Some(Instant::now() + secs);
@@ -136,7 +148,7 @@ impl RateLimiter {
     }
 
     fn force_wait(&self, d: Duration) {
-        self.state.lock().unwrap().global_until = Some(Instant::now() + d);
+        self.state().global_until = Some(Instant::now() + d);
     }
 }
 
@@ -230,8 +242,8 @@ impl Rest {
 
             let mut req = self.http.request(method.clone(), &url);
             if let Some((files, payload)) = files {
-                let mut form = reqwest::multipart::Form::new()
-                    .text("payload_json", payload.to_string());
+                let mut form =
+                    reqwest::multipart::Form::new().text("payload_json", payload.to_string());
                 for (i, file) in files.iter().enumerate() {
                     let part = reqwest::multipart::Part::bytes(file.bytes.clone())
                         .file_name(file.filename.clone())
@@ -311,7 +323,8 @@ impl Rest {
     }
 
     pub async fn guild_channels(&self, guild: Id) -> Result<Vec<Channel>> {
-        self.send(Method::GET, &format!("/guilds/{guild}/channels")).await
+        self.send(Method::GET, &format!("/guilds/{guild}/channels"))
+            .await
     }
 
     pub async fn private_channels(&self) -> Result<Vec<Channel>> {
@@ -350,7 +363,9 @@ impl Rest {
 
         let route = format!("/channels/{channel}/messages");
         if files.is_empty() {
-            return self.send_with(Method::POST, &route, Some(&payload), None).await;
+            return self
+                .send_with(Method::POST, &route, Some(&payload), None)
+                .await;
         }
         self.send_with(Method::POST, &route, None, Some((files, &payload)))
             .await
@@ -368,7 +383,10 @@ impl Rest {
 
     pub async fn delete_message(&self, channel: Id, message: Id) -> Result<()> {
         let _: Value = self
-            .send(Method::DELETE, &format!("/channels/{channel}/messages/{message}"))
+            .send(
+                Method::DELETE,
+                &format!("/channels/{channel}/messages/{message}"),
+            )
             .await?;
         Ok(())
     }

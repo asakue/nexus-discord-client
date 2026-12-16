@@ -62,7 +62,12 @@ pub struct Receiver {
 }
 
 impl Receiver {
-    fn spawn(socket: std::net::UdpSocket, key: [u8; 32], mode: VoiceEncryptionMode, own_ssrc: u32) -> Self {
+    fn spawn(
+        socket: std::net::UdpSocket,
+        key: [u8; 32],
+        mode: VoiceEncryptionMode,
+        own_ssrc: u32,
+    ) -> Self {
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let packets = Arc::new(AtomicU64::new(0));
@@ -95,7 +100,10 @@ impl Receiver {
                             }
                             if let Ok(payload) = crypto.decrypt(&buf[..len]) {
                                 counter.fetch_add(1, Ordering::Relaxed);
-                                if tx.send((header.sequence, header.timestamp, payload)).is_err() {
+                                if tx
+                                    .send((header.sequence, header.timestamp, payload))
+                                    .is_err()
+                                {
                                     break;
                                 }
                             }
@@ -392,8 +400,10 @@ impl AudioEngine {
                 match self.codec.encode(&frame) {
                     Ok(packet) => {
                         if let Some(sender) = &mut self.sender {
-                            let level = ((stats.input_db.clamp(-80.0, 0.0) + 80.0) / 80.0 * 127.0) as u8;
-                            if let Err(e) = sender.send(&packet, FRAME_SAMPLES as u32, Some(level)) {
+                            let level =
+                                ((stats.input_db.clamp(-80.0, 0.0) + 80.0) / 80.0 * 127.0) as u8;
+                            if let Err(e) = sender.send(&packet, FRAME_SAMPLES as u32, Some(level))
+                            {
                                 warn!(%e, "failed to send a voice frame");
                             } else {
                                 self.frames_sent += 1;

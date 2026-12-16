@@ -5,14 +5,23 @@ on:
     branches: [main]
   pull_request:
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - name: cargo check
-        run: cargo check --workspace --all-targets
+      - name: cargo fmt
+        run: cargo fmt --all --check
+      - name: cargo clippy
+        # The workspace is warning-free on purpose: a new deprecation or a
+        # forgotten import fails the build instead of piling up.
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: cargo test
         run: cargo test --workspace --lib --bins -j 2

@@ -9,16 +9,16 @@ pub mod images;
 pub mod members;
 pub mod rail;
 pub mod settings;
-pub mod titlebar;
 pub mod sidebar;
+pub mod titlebar;
 pub mod userpanel;
 
 pub use icons::Icon;
 
 use crate::theme::Theme;
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Pos2,
-    Rect, Response, RichText, Sense, Stroke, Ui, Vec2,
+    self, Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Pos2, Rect,
+    Response, RichText, Sense, Stroke, Ui, Vec2,
 };
 
 /// Family name of the semi-bold face (Segoe UI Semibold on Windows).
@@ -33,11 +33,17 @@ pub fn install_fonts(ctx: &egui::Context) {
     let candidates: [(&str, &[&str]); 2] = [
         (
             "Segoe UI",
-            &["C:/Windows/Fonts/segoeui.ttf", "C:/Windows/Fonts/segoeuil.ttf"],
+            &[
+                "C:/Windows/Fonts/segoeui.ttf",
+                "C:/Windows/Fonts/segoeuil.ttf",
+            ],
         ),
         (
             "Segoe UI Semibold",
-            &["C:/Windows/Fonts/seguisb.ttf", "C:/Windows/Fonts/segoeuib.ttf"],
+            &[
+                "C:/Windows/Fonts/seguisb.ttf",
+                "C:/Windows/Fonts/segoeuib.ttf",
+            ],
         ),
     ];
 
@@ -74,10 +80,7 @@ pub fn install_fonts(ctx: &egui::Context) {
     }
 
     if let Some(regular) = &names[0] {
-        let list = fonts
-            .families
-            .entry(FontFamily::Proportional)
-            .or_default();
+        let list = fonts.families.entry(FontFamily::Proportional).or_default();
         list.insert(0, regular.clone());
     }
     let bold = names[1].clone().or_else(|| names[0].clone());
@@ -205,7 +208,14 @@ pub fn face(ui: &mut Ui, rect: Rect, name: &str, color: Color32, url: Option<&st
 }
 
 /// Square avatar for a server icon: image when available, initials otherwise.
-pub fn guild_face(ui: &mut Ui, rect: Rect, name: &str, color: Color32, url: Option<&str>, radius: f32) {
+pub fn guild_face(
+    ui: &mut Ui,
+    rect: Rect,
+    name: &str,
+    color: Color32,
+    url: Option<&str>,
+    radius: f32,
+) {
     if let Some(url) = url {
         if let Some(texture) = images::texture(ui.ctx(), url) {
             ui.put(
@@ -252,11 +262,9 @@ pub fn avatar(
     if let Some(status) = status {
         let r = size * 0.29;
         let center = Pos2::new(rect.max.x - r * 0.85, rect.max.y - r * 0.85);
-        let ring = if theme.dark {
-            theme.palette.bg_sidebar.0
-        } else {
-            theme.palette.bg_sidebar.0
-        };
+        // The ring is always the sidebar colour: it has to read as a hole cut
+        // in the avatar on both light and dark themes.
+        let ring = theme.palette.bg_sidebar.0;
         painter.circle_filled(center, r + 2.5, ring);
         painter.circle_filled(center, r, status.color(theme));
         if status == Status::Idle {
@@ -294,10 +302,7 @@ pub fn hash_icon(painter: &egui::Painter, rect: Rect, color: Color32, stroke: f3
     for dy in [-h * 0.24, h * 0.24] {
         let y = c.y + dy;
         painter.line_segment(
-            [
-                Pos2::new(c.x - w * 0.62, y),
-                Pos2::new(c.x + w * 0.62, y),
-            ],
+            [Pos2::new(c.x - w * 0.62, y), Pos2::new(c.x + w * 0.62, y)],
             stroke,
         );
     }
@@ -326,10 +331,7 @@ pub fn speaker_icon(painter: &egui::Painter, rect: Rect, color: Color32, stroke:
             (0..=10)
                 .map(|k| {
                     let a = -0.9 + 1.8 * k as f32 / 10.0;
-                    Pos2::new(
-                        c.x + s * 0.06 + a.cos() * s * r,
-                        c.y + a.sin() * s * r,
-                    )
+                    Pos2::new(c.x + s * 0.06 + a.cos() * s * r, c.y + a.sin() * s * r)
                 })
                 .collect::<Vec<_>>(),
             Stroke::new(stroke.width * if i == 0 { 1.6 } else { 1.2 }, color),
@@ -362,13 +364,7 @@ pub fn chevron(painter: &egui::Painter, center: Pos2, size: f32, color: Color32,
 }
 
 /// Square icon button with a hover wash, the way Discord's header tools behave.
-pub fn icon_btn(
-    ui: &mut Ui,
-    glyph: &str,
-    theme: &Theme,
-    size: f32,
-    active: bool,
-) -> Response {
+pub fn icon_btn(ui: &mut Ui, glyph: &str, theme: &Theme, size: f32, active: bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click());
     let hovered = response.hovered();
     if hovered || active {

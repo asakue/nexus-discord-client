@@ -4,7 +4,7 @@ use crate::{AudioError, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use parking_lot::Mutex;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 #[derive(Debug, Clone)]
@@ -95,7 +95,8 @@ impl CaptureShared {
             }
             ring.push_back(*s);
         }
-        self.captured.fetch_add(samples.len() as u64, Ordering::Relaxed);
+        self.captured
+            .fetch_add(samples.len() as u64, Ordering::Relaxed);
         self.peak_bits.store(peak.to_bits(), Ordering::Relaxed);
     }
 }
