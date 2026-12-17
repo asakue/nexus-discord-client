@@ -1097,7 +1097,9 @@ impl ThemeManager {
 
     /// Reload every `*.toml` in the theme directory. Returns how many changed.
     pub fn reload(&mut self) -> usize {
-        self.ensure_dir();
+        if !self.dir.exists() {
+            self.ensure_dir();
+        }
         let mut changed = 0;
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
             return 0;
@@ -1405,6 +1407,12 @@ mod reload_tests {
             Color::rgb(0x00, 0xff, 0x00),
             "reloaded palette should be visible"
         );
+        // Calling reload again immediately when nothing changed returns 0.
+        assert_eq!(manager.reload(), 0);
+        // If directory is removed, reload recreates it cleanly without panicking.
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(manager.reload(), 0);
+        assert!(dir.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

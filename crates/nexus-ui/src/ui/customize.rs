@@ -186,7 +186,8 @@ fn preview(ui: &mut Ui, theme: &Theme) {
         },
         theme.palette.bg_rail.0,
     );
-    for i in 0..3 {
+    const RAIL_IDS: [&str; 3] = ["p0", "p1", "p2"];
+    for (i, id) in RAIL_IDS.iter().enumerate() {
         let c = Pos2::new(
             rail_rect.center().x,
             rail_rect.min.y + 26.0 + i as f32 * 40.0,
@@ -194,7 +195,7 @@ fn preview(ui: &mut Ui, theme: &Theme) {
         let fill = if i == 0 {
             theme.palette.accent.0
         } else {
-            crate::ui::name_color(&format!("p{i}"))
+            crate::ui::name_color(id)
         };
         painter.rect_filled(
             Rect::from_center_size(c, Vec2::splat(28.0)),
@@ -263,17 +264,19 @@ fn preview(ui: &mut Ui, theme: &Theme) {
         crate::ui::bold(10.0),
         theme.palette.text.0,
     );
+    const USER_IDS: [&str; 3] = ["u0", "u1", "u2"];
+    const USER_NAMES: [&str; 3] = ["пользователь0", "пользователь1", "пользователь2"];
     for i in 0..3 {
         let y = chat.min.y + 44.0 + i as f32 * 34.0;
         painter.circle_filled(
             Pos2::new(chat.min.x + 18.0, y),
             10.0,
-            crate::ui::name_color(&format!("u{i}")),
+            crate::ui::name_color(USER_IDS[i]),
         );
         painter.text(
             Pos2::new(chat.min.x + 34.0, y - 5.0),
             Align2::LEFT_CENTER,
-            format!("пользователь{i}"),
+            USER_NAMES[i],
             crate::ui::bold(9.0),
             theme.palette.text.0,
         );
@@ -311,17 +314,19 @@ fn preview(ui: &mut Ui, theme: &Theme) {
         },
         theme.palette.bg_sidebar.0,
     );
+    const MEMBER_IDS: [&str; 3] = ["m0", "m1", "m2"];
+    const MEMBER_LABELS: [&str; 3] = ["m1", "m2", "m3"];
     for i in 0..3 {
         let y = members.min.y + 26.0 + i as f32 * 28.0;
         painter.circle_filled(
             Pos2::new(members.min.x + 16.0, y),
             8.0,
-            crate::ui::name_color(&format!("m{i}")),
+            crate::ui::name_color(MEMBER_IDS[i]),
         );
         painter.text(
             Pos2::new(members.min.x + 30.0, y),
             Align2::LEFT_CENTER,
-            format!("m{}", i + 1),
+            MEMBER_LABELS[i],
             FontId::proportional(8.5),
             theme.palette.text_muted.0,
         );

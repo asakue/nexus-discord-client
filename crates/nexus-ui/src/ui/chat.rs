@@ -503,19 +503,14 @@ const QUICK_REACTIONS: &[&str] = &["👍", "❤️", "😂", "🔥", "👀", "�
 fn hover_toolbar(
     ui: &mut Ui,
     theme: &Theme,
-    rect: Rect,
+    bar: Rect,
     message: &Message,
     is_own: bool,
     reaction_picker_for: &mut Option<Id>,
+    reaction_just_opened: &mut bool,
+    message_context_menu: &mut Option<(Id, Pos2)>,
     action: &mut MessagesAction,
 ) {
-    let btn_count = if is_own { 5 } else { 3 };
-    let height = 32.0;
-    let width = btn_count as f32 * 30.0 + 8.0;
-    let bar = Rect::from_min_size(
-        Pos2::new(rect.max.x - width - 8.0, rect.min.y - 4.0),
-        Vec2::new(width, height),
-    );
     let painter = ui.painter();
     painter.rect_filled(bar, theme.radius(4.0), theme.floating());
     painter.rect_stroke(
@@ -557,6 +552,8 @@ fn hover_toolbar(
             *reaction_picker_for = None;
         } else {
             *reaction_picker_for = Some(message.id);
+            *reaction_just_opened = true;
+            *message_context_menu = None;
         }
     }
     if btn(Icon::Reply, "Ответить", false) {
@@ -590,9 +587,15 @@ fn message_row(
     message: &Message,
     grouped: bool,
     me: Option<&User>,
+    my_mention: Option<&str>,
     channel_names: &HashMap<Id, String>,
     action: &mut MessagesAction,
     reaction_picker_for: &mut Option<Id>,
+    reaction_anchor: &mut Option<(Id, Rect)>,
+    reaction_just_opened: &mut bool,
+    message_context_menu: &mut Option<(Id, Pos2)>,
+    context_just_opened: &mut bool,
+    overlay_blocks_input: bool,
     show_avatars: bool,
     show_timestamps: bool,
     show_toolbar: bool,
@@ -609,7 +612,7 @@ fn message_row(
         && me
             .map(|u| {
                 message.mentions.iter().any(|x| x.id == u.id)
-                    || message.content.contains(&format!("<@{}>", u.id.0))
+                    || my_mention.is_some_and(|tag| message.content.contains(tag))
             })
             .unwrap_or(false);
 
@@ -709,34 +712,6 @@ fn message_row(
                         .color(theme.palette.text_faint.alpha(0.8)),
                 );
             }
-
-            if *reaction_picker_for == Some(message.id) {
-                ui.add_space(4.0);
-                egui::Frame::NONE
-                    .fill(theme.floating())
-                    .stroke(Stroke::new(1.0, theme.palette.border.0))
-                    .corner_radius(theme.radius(6.0))
-                    .inner_margin(egui::Margin::symmetric(6, 4))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
-                            for emoji in QUICK_REACTIONS {
-                                if ui
-                                    .add(
-                                        egui::Button::new(RichText::new(*emoji).size(15.0))
-                                            .fill(Color32::TRANSPARENT)
-                                            .stroke(Stroke::NONE),
-                                    )
-                                    .clicked()
-                                {
-                                    action.toggle_reaction =
-                                        Some((message.id, (*emoji).to_string(), false));
-                                    *reaction_picker_for = None;
-                                }
-                            }
-                        });
-                    });
-            }
         });
     });
 
@@ -744,6 +719,9 @@ fn message_row(
         Pos2::new(start.x, start.y),
         Pos2::new(start.x + full_width, ui.cursor().min.y),
     );
+    if *reaction_picker_for == Some(message.id) {
+        *reaction_anchor = Some((message.id, rect));
+    }
     if mentions_me {
         ui.painter().rect_filled(
             rect,
@@ -756,7 +734,31 @@ fn message_row(
             theme.palette.warning.0,
         );
     }
-    if ui.rect_contains_pointer(rect) {
+
+    let btn_count = if is_own { 5 } else { 3 };
+    let bar_width = btn_count as f32 * 30.0 + 8.0;
+    let bar_rect = Rect::from_min_size(
+        Pos2::new(rect.max.x - bar_width - 8.0, rect.min.y - 4.0),
+        Vec2::new(bar_width, 32.0),
+    );
+    let pointer_over_row = !overlay_blocks_input
+        && (ui.rect_contains_pointer(rect.union(bar_rect))
+            || *reaction_picker_for == Some(message.id)
+            || message_context_menu.is_some_and(|(id, _)| id == message.id));
+
+    if !overlay_blocks_input
+        && ui.rect_contains_pointer(rect)
+        && ui.input(|i| i.pointer.secondary_clicked())
+    {
+        let pos = ui
+            .input(|i| i.pointer.interact_pos())
+            .unwrap_or(rect.center());
+        *message_context_menu = Some((message.id, pos));
+        *context_just_opened = true;
+        *reaction_picker_for = None;
+    }
+
+    if pointer_over_row {
         ui.painter().rect_filled(
             rect,
             CornerRadius::ZERO,
@@ -766,14 +768,16 @@ fn message_row(
                 Color32::from_black_alpha(6)
             },
         );
-        if show_toolbar {
+        if show_toolbar && !overlay_blocks_input {
             hover_toolbar(
                 ui,
                 theme,
-                rect,
+                bar_rect,
                 message,
                 is_own,
                 reaction_picker_for,
+                reaction_just_opened,
+                message_context_menu,
                 action,
             );
         }
@@ -783,14 +787,17 @@ fn message_row(
 
 /// The scrolling message list with day dividers, grouping and typing state.
 #[allow(clippy::too_many_arguments)]
-pub fn messages(
+pub fn messages<'a>(
     ui: &mut Ui,
     theme: &Theme,
     me: Option<&User>,
-    messages: &[Message],
+    all_messages: &'a [Message],
+    filtered_indices: Option<&[usize]>,
     channel_names: &HashMap<Id, String>,
     typing: &[(String, std::time::Instant)],
     reaction_picker_for: &mut Option<Id>,
+    message_context_menu: &mut Option<(Id, Pos2)>,
+    overlay_blocks_input: bool,
     grow: bool,
     show_avatars: bool,
     show_timestamps: bool,
@@ -798,10 +805,18 @@ pub fn messages(
     show_reactions: bool,
     highlight_mentions: bool,
     clock_24h: bool,
-    is_filtered: bool,
 ) -> MessagesAction {
     let mut action = MessagesAction::default();
     let padding = theme.metrics.padding_chat;
+    let is_filtered = filtered_indices.is_some();
+    let has_messages = match filtered_indices {
+        Some(indices) => !indices.is_empty(),
+        None => !all_messages.is_empty(),
+    };
+    let my_mention = me.map(|u| format!("<@{}>", u.id.0));
+    let mut reaction_anchor: Option<(Id, Rect)> = None;
+    let mut reaction_just_opened = false;
+    let mut context_just_opened = false;
 
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
@@ -809,7 +824,7 @@ pub fn messages(
         .id_salt("nexus-messages")
         .show(ui, |ui| {
             ui.add_space(8.0);
-            if !messages.is_empty() && !is_filtered {
+            if has_messages && !is_filtered {
                 ui.horizontal(|ui| {
                     ui.add_space(padding);
                     if ui
@@ -833,44 +848,66 @@ pub fn messages(
 
             let mut day = String::new();
             let mut previous: Option<&Message> = None;
-            for message in messages {
-                let this_day = message.timestamp.get(..10).unwrap_or("").to_string();
-                if this_day != day && !this_day.is_empty() {
-                    day = this_day.clone();
-                    ui.add_space(8.0);
-                    chat::day_divider(ui, theme, &friendly_day(&day));
-                    ui.add_space(2.0);
-                    previous = None;
-                }
-                let grouped = previous
-                    .map(|p| {
-                        p.author.id == message.author.id
-                            && message.referenced_message.is_none()
-                            && minutes_between(&p.timestamp, &message.timestamp) < 5
-                    })
-                    .unwrap_or(false);
-                ui.horizontal(|ui| {
-                    ui.add_space(padding);
-                    ui.vertical(|ui| {
-                        message_row(
-                            ui,
-                            theme,
-                            message,
-                            grouped,
-                            me,
-                            channel_names,
-                            &mut action,
-                            reaction_picker_for,
-                            show_avatars,
-                            show_timestamps,
-                            show_toolbar,
-                            show_reactions,
-                            highlight_mentions,
-                            clock_24h,
-                        );
+            let mut render_one =
+                |ui: &mut Ui, message: &'a Message, prev: &mut Option<&'a Message>| {
+                    let this_day = message.timestamp.get(..10).unwrap_or("");
+                    if !this_day.is_empty() && this_day != day {
+                        day.clear();
+                        day.push_str(this_day);
+                        ui.add_space(8.0);
+                        chat::day_divider(ui, theme, &friendly_day(&day));
+                        ui.add_space(2.0);
+                        *prev = None;
+                    }
+                    let grouped = prev
+                        .map(|p| {
+                            p.author.id == message.author.id
+                                && message.referenced_message.is_none()
+                                && minutes_between(&p.timestamp, &message.timestamp) < 5
+                        })
+                        .unwrap_or(false);
+                    ui.horizontal(|ui| {
+                        ui.add_space(padding);
+                        ui.vertical(|ui| {
+                            message_row(
+                                ui,
+                                theme,
+                                message,
+                                grouped,
+                                me,
+                                my_mention.as_deref(),
+                                channel_names,
+                                &mut action,
+                                reaction_picker_for,
+                                &mut reaction_anchor,
+                                &mut reaction_just_opened,
+                                message_context_menu,
+                                &mut context_just_opened,
+                                overlay_blocks_input,
+                                show_avatars,
+                                show_timestamps,
+                                show_toolbar,
+                                show_reactions,
+                                highlight_mentions,
+                                clock_24h,
+                            );
+                        });
                     });
-                });
-                previous = Some(message);
+                    *prev = Some(message);
+                };
+
+            if let Some(indices) = filtered_indices {
+                let start = indices.len().saturating_sub(200);
+                for &idx in &indices[start..] {
+                    if let Some(message) = all_messages.get(idx) {
+                        render_one(ui, message, &mut previous);
+                    }
+                }
+            } else {
+                let start = all_messages.len().saturating_sub(200);
+                for message in &all_messages[start..] {
+                    render_one(ui, message, &mut previous);
+                }
             }
 
             if !typing.is_empty() && !is_filtered {
@@ -901,6 +938,172 @@ pub fn messages(
             }
             ui.add_space(16.0);
         });
+
+    if !overlay_blocks_input {
+        if let Some((target_id, row_rect)) = reaction_anchor {
+            let screen = ui.ctx().content_rect();
+            let anchor_x = (row_rect.max.x - 8.0)
+                .clamp((screen.min.x + 240.0).min(screen.max.x), screen.max.x - 4.0);
+            let place_above = row_rect.min.y - 44.0 >= screen.min.y + 4.0;
+            let (pivot, anchor_y) = if place_above {
+                (
+                    Align2::RIGHT_BOTTOM,
+                    (row_rect.min.y - 4.0).clamp(screen.min.y + 42.0, screen.max.y - 4.0),
+                )
+            } else {
+                (
+                    Align2::RIGHT_TOP,
+                    (row_rect.max.y + 4.0).clamp(
+                        screen.min.y + 4.0,
+                        (screen.max.y - 42.0).max(screen.min.y + 4.0),
+                    ),
+                )
+            };
+            let area_resp = egui::Area::new(egui::Id::unique("message-reaction-picker"))
+                .pivot(pivot)
+                .fixed_pos(Pos2::new(anchor_x, anchor_y))
+                .order(egui::Order::Foreground)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::NONE
+                        .fill(theme.floating())
+                        .stroke(Stroke::new(1.0, theme.palette.border.0))
+                        .corner_radius(theme.radius(6.0))
+                        .inner_margin(egui::Margin::symmetric(6, 4))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                for emoji in QUICK_REACTIONS {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(RichText::new(*emoji).size(15.0))
+                                                .fill(Color32::TRANSPARENT)
+                                                .stroke(Stroke::NONE),
+                                        )
+                                        .clicked()
+                                    {
+                                        action.toggle_reaction =
+                                            Some((target_id, (*emoji).to_string(), false));
+                                        *reaction_picker_for = None;
+                                    }
+                                }
+                            });
+                        });
+                })
+                .response;
+
+            if !reaction_just_opened && area_resp.clicked_elsewhere() {
+                *reaction_picker_for = None;
+            }
+            if reaction_picker_for.is_some()
+                && !egui::Popup::is_any_open(ui.ctx())
+                && ui
+                    .ctx()
+                    .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                *reaction_picker_for = None;
+            }
+        }
+
+        if let Some((target_id, raw_pos)) = *message_context_menu {
+            if let Some(target_msg) = all_messages.iter().find(|m| m.id == target_id) {
+                let is_own = me.map(|u| u.id == target_msg.author.id).unwrap_or(false);
+                let screen = ui.ctx().content_rect();
+                let menu_w = 180.0;
+                let menu_h = if is_own { 156.0 } else { 98.0 };
+                let clamped = Pos2::new(
+                    raw_pos.x.clamp(
+                        screen.min.x + 4.0,
+                        (screen.max.x - menu_w).max(screen.min.x + 4.0),
+                    ),
+                    raw_pos.y.clamp(
+                        screen.min.y + 4.0,
+                        (screen.max.y - menu_h).max(screen.min.y + 4.0),
+                    ),
+                );
+                let area_resp = egui::Area::new(egui::Id::unique("message-context-menu"))
+                    .fixed_pos(clamped)
+                    .order(egui::Order::Foreground)
+                    .show(ui.ctx(), |ui| {
+                        egui::Frame::NONE
+                            .fill(theme.floating())
+                            .stroke(Stroke::new(1.0, theme.palette.border.0))
+                            .corner_radius(theme.radius(6.0))
+                            .inner_margin(egui::Margin::same(6))
+                            .show(ui, |ui| {
+                                ui.set_width(menu_w - 12.0);
+                                let menu_ctx = ui.ctx().clone();
+                                let mut menu_item = |label: &str, danger: bool| -> bool {
+                                    let (r, resp) = ui.allocate_exact_size(
+                                        Vec2::new(menu_w - 12.0, 26.0),
+                                        Sense::click(),
+                                    );
+                                    if resp.hovered() {
+                                        ui.painter().rect_filled(
+                                            r,
+                                            theme.radius(4.0),
+                                            if danger {
+                                                theme.palette.danger.alpha(0.18)
+                                            } else {
+                                                theme.overlay(0.08)
+                                            },
+                                        );
+                                    }
+                                    ui.painter().text(
+                                        Pos2::new(r.min.x + 8.0, r.center().y),
+                                        Align2::LEFT_CENTER,
+                                        label,
+                                        FontId::proportional(13.0),
+                                        if danger {
+                                            theme.palette.danger.0
+                                        } else {
+                                            theme.text_strong()
+                                        },
+                                    );
+                                    resp.clicked()
+                                };
+
+                                if menu_item("Ответить", false) {
+                                    action.reply = Some(target_msg.clone());
+                                    *message_context_menu = None;
+                                }
+                                if menu_item("Копировать текст", false) {
+                                    menu_ctx.copy_text(target_msg.content.clone());
+                                    *message_context_menu = None;
+                                }
+                                if menu_item("Копировать ID", false) {
+                                    menu_ctx.copy_text(target_msg.id.0.to_string());
+                                    *message_context_menu = None;
+                                }
+                                if is_own {
+                                    if menu_item("Редактировать", false) {
+                                        action.edit = Some(target_msg.clone());
+                                        *message_context_menu = None;
+                                    }
+                                    if menu_item("Удалить", true) {
+                                        action.delete = Some(target_msg.id);
+                                        *message_context_menu = None;
+                                    }
+                                }
+                            });
+                    })
+                    .response;
+
+                if !context_just_opened && area_resp.clicked_elsewhere() {
+                    *message_context_menu = None;
+                }
+                if message_context_menu.is_some()
+                    && !egui::Popup::is_any_open(ui.ctx())
+                    && ui
+                        .ctx()
+                        .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                {
+                    *message_context_menu = None;
+                }
+            } else {
+                *message_context_menu = None;
+            }
+        }
+    }
 
     action
 }
@@ -961,274 +1164,767 @@ pub fn composer(
     editing: Option<&Message>,
     pending_files: &[UploadFile],
     emoji_picker_open: &mut bool,
+    overlay_blocks_input: bool,
 ) -> ComposerAction {
     let mut action = ComposerAction::default();
-    let m = &theme.metrics;
-    let padding = m.padding_chat;
+    if overlay_blocks_input {
+        *emoji_picker_open = false;
+    }
+    ui.add_enabled_ui(!overlay_blocks_input, |ui| {
+        let m = &theme.metrics;
+        let padding = m.padding_chat;
+        let edit_id = egui::Id::unique("nexus-composer-input");
 
-    if let Some(editing) = editing {
-        ui.horizontal(|ui| {
-            ui.add_space(padding);
-            ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(
-                RichText::new("Редактирование сообщения")
-                    .size(12.0)
-                    .color(theme.palette.accent.0),
-            );
-            let preview: String = editing.content.chars().take(50).collect();
-            ui.label(
-                RichText::new(preview)
-                    .size(12.0)
-                    .color(theme.palette.text_faint.0),
-            );
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new("Отменить")
-                            .size(11.0)
-                            .color(theme.palette.text_muted.0),
+        if let Some(editing) = editing {
+            ui.horizontal(|ui| {
+                ui.add_space(padding);
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    RichText::new("Редактирование сообщения")
+                        .size(12.0)
+                        .color(theme.palette.accent.0),
+                );
+                let preview: String = editing.content.chars().take(50).collect();
+                ui.label(
+                    RichText::new(preview)
+                        .size(12.0)
+                        .color(theme.palette.text_faint.0),
+                );
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Отменить")
+                                .size(11.0)
+                                .color(theme.palette.text_muted.0),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE),
                     )
-                    .fill(Color32::TRANSPARENT)
-                    .stroke(Stroke::NONE),
-                )
-                .clicked()
-            {
-                action.cancel_edit = true;
-            }
-        });
-        ui.add_space(2.0);
-    } else if let Some(reply) = reply {
-        ui.horizontal(|ui| {
-            ui.add_space(padding);
-            ui.spacing_mut().item_spacing.x = 6.0;
-            ui.label(
-                RichText::new(format!("Ответ {}", reply.author.display_name()))
-                    .size(12.0)
-                    .color(theme.palette.text_muted.0),
-            );
-            let preview: String = reply.content.chars().take(60).collect();
-            ui.label(
-                RichText::new(preview)
-                    .size(12.0)
-                    .color(theme.palette.text_faint.0),
-            );
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new("Отменить")
-                            .size(11.0)
-                            .color(theme.palette.text_muted.0),
+                    .clicked()
+                {
+                    action.cancel_edit = true;
+                }
+            });
+            ui.add_space(2.0);
+        } else if let Some(reply) = reply {
+            ui.horizontal(|ui| {
+                ui.add_space(padding);
+                ui.spacing_mut().item_spacing.x = 6.0;
+                ui.label(
+                    RichText::new(format!("Ответ {}", reply.author.display_name()))
+                        .size(12.0)
+                        .color(theme.palette.text_muted.0),
+                );
+                let preview: String = reply.content.chars().take(60).collect();
+                ui.label(
+                    RichText::new(preview)
+                        .size(12.0)
+                        .color(theme.palette.text_faint.0),
+                );
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Отменить")
+                                .size(11.0)
+                                .color(theme.palette.text_muted.0),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE),
                     )
-                    .fill(Color32::TRANSPARENT)
-                    .stroke(Stroke::NONE),
-                )
-                .clicked()
-            {
-                action.cancel_reply = true;
-            }
-        });
-        ui.add_space(2.0);
-    }
-
-    if !pending_files.is_empty() {
-        ui.horizontal_wrapped(|ui| {
-            ui.add_space(padding);
-            ui.spacing_mut().item_spacing.x = 6.0;
-            for (idx, file) in pending_files.iter().enumerate() {
-                egui::Frame::NONE
-                    .fill(theme.palette.bg_elevated.0)
-                    .stroke(Stroke::new(1.0, theme.palette.border.0))
-                    .corner_radius(theme.radius(6.0))
-                    .inner_margin(egui::Margin::symmetric(8, 3))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} ({})",
-                                    file.filename,
-                                    human_size(file.bytes.len() as u64)
-                                ))
-                                .size(11.5)
-                                .color(theme.palette.text.0),
-                            );
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("×").size(13.0).color(theme.palette.danger.0),
-                                    )
-                                    .fill(Color32::TRANSPARENT)
-                                    .stroke(Stroke::NONE),
-                                )
-                                .clicked()
-                            {
-                                action.remove_file = Some(idx);
-                            }
-                        });
-                    });
-            }
-        });
-        ui.add_space(4.0);
-    }
-
-    let lines = text.lines().count().clamp(1, 5);
-    let box_h = 44.0 + (lines - 1) as f32 * 18.0;
-
-    let (outer, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), box_h), Sense::hover());
-    let rect = Rect::from_min_max(
-        Pos2::new(outer.min.x + padding, outer.min.y),
-        Pos2::new(
-            (outer.max.x - padding).max(outer.min.x + padding + 80.0),
-            outer.max.y,
-        ),
-    );
-    ui.painter().rect_filled(
-        rect,
-        theme.radius(m.radius_modal),
-        theme.palette.bg_composer.0,
-    );
-
-    // Plus button (attach files).
-    let plus_center = Pos2::new(rect.min.x + 16.0 + 12.0, rect.center().y);
-    let plus_rect = Rect::from_center_size(plus_center, Vec2::splat(28.0));
-    let plus_resp = ui.interact(
-        plus_rect,
-        ui.scope_id().with("composer-plus"),
-        Sense::click(),
-    );
-    ui.painter().circle_filled(
-        plus_rect.center(),
-        12.0,
-        if plus_resp.hovered() {
-            theme.text_strong()
-        } else {
-            theme.palette.text_muted.alpha(0.85)
-        },
-    );
-    icons::draw(
-        ui.painter(),
-        Rect::from_center_size(plus_rect.center(), Vec2::splat(16.0)),
-        Icon::Plus,
-        theme.palette.bg_composer.0,
-    );
-    if plus_resp.on_hover_text("Прикрепить файл").clicked() {
-        action.attach_files = true;
-    }
-
-    // Right-hand tools: emoji picker + visual buttons.
-    let mut x = rect.max.x - 12.0;
-    for icon in [Icon::Smile, Icon::Sticker, Icon::Gif, Icon::Gift] {
-        x -= 24.0;
-        let r = Rect::from_min_size(Pos2::new(x, rect.center().y - 12.0), Vec2::splat(24.0));
-        let resp = ui.interact(r, ui.scope_id().with(icon as u8), Sense::click());
-        let active = icon == Icon::Smile && *emoji_picker_open;
-        icons::draw(
-            ui.painter(),
-            r,
-            icon,
-            if resp.hovered() || active {
-                theme.text_strong()
-            } else {
-                theme.palette.text_muted.0
-            },
-        );
-        if icon == Icon::Smile && resp.on_hover_text("Эмодзи").clicked() {
-            *emoji_picker_open = !*emoji_picker_open;
-            action.toggle_emoji_picker = true;
+                    .clicked()
+                {
+                    action.cancel_reply = true;
+                }
+            });
+            ui.add_space(2.0);
         }
-        x -= 6.0;
-    }
 
-    if *emoji_picker_open {
-        let picker_w = 236.0;
-        let picker_rect = Rect::from_min_size(
-            Pos2::new((rect.max.x - picker_w).max(rect.min.x), rect.min.y - 76.0),
-            Vec2::new(picker_w, 70.0),
-        );
-        egui::Area::new(egui::Id::unique("composer-emoji-popup"))
-            .fixed_pos(picker_rect.min)
-            .order(egui::Order::Foreground)
-            .show(ui.ctx(), |ui| {
-                egui::Frame::NONE
-                    .fill(theme.floating())
-                    .stroke(Stroke::new(1.0, theme.palette.border.0))
-                    .corner_radius(theme.radius(8.0))
-                    .inner_margin(egui::Margin::same(8))
-                    .show(ui, |ui| {
-                        ui.set_max_width(picker_w - 16.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::splat(4.0);
-                            for emoji in COMPOSER_EMOJIS {
+        if !pending_files.is_empty() {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_space(padding);
+                ui.spacing_mut().item_spacing.x = 6.0;
+                for (idx, file) in pending_files.iter().enumerate() {
+                    egui::Frame::NONE
+                        .fill(theme.palette.bg_elevated.0)
+                        .stroke(Stroke::new(1.0, theme.palette.border.0))
+                        .corner_radius(theme.radius(6.0))
+                        .inner_margin(egui::Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} ({})",
+                                        file.filename,
+                                        human_size(file.bytes.len() as u64)
+                                    ))
+                                    .size(11.5)
+                                    .color(theme.palette.text.0),
+                                );
                                 if ui
                                     .add(
-                                        egui::Button::new(RichText::new(*emoji).size(16.0))
-                                            .fill(Color32::TRANSPARENT)
-                                            .stroke(Stroke::NONE),
+                                        egui::Button::new(
+                                            RichText::new("×")
+                                                .size(13.0)
+                                                .color(theme.palette.danger.0),
+                                        )
+                                        .fill(Color32::TRANSPARENT)
+                                        .stroke(Stroke::NONE),
                                     )
                                     .clicked()
                                 {
-                                    text.push_str(emoji);
-                                    *emoji_picker_open = false;
+                                    action.remove_file = Some(idx);
                                 }
-                            }
+                            });
                         });
-                    });
+                }
             });
-    }
+            ui.add_space(4.0);
+        }
 
-    // Intercept unmodified Enter before TextEdit::multiline inserts a newline.
-    let edit_id = egui::Id::unique("nexus-composer-input");
-    let has_focus = ui.ctx().memory(|m| m.has_focus(edit_id));
-    let send_enter =
-        has_focus && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        let lines = text.lines().count().clamp(1, 5);
+        let box_h = 44.0 + (lines - 1) as f32 * 18.0;
 
-    let edit_left = plus_rect.max.x + 8.0;
-    let edit_rect = Rect::from_min_max(
-        Pos2::new(edit_left, rect.min.y + 8.0),
-        Pos2::new((x + 2.0).max(edit_left + 60.0), rect.max.y - 6.0),
-    );
-    let mut edit_ui = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(edit_rect)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
-    );
-    let response = edit_ui.add(
-        egui::TextEdit::multiline(text)
-            .id(edit_id)
-            .desired_rows(lines)
-            .hint_text(RichText::new(placeholder).color(theme.palette.text_faint.alpha(0.9)))
-            .desired_width(f32::INFINITY)
-            .frame(egui::Frame::NONE)
-            .text_color(theme.text_strong())
-            .font(FontId::proportional(m.font_body)),
-    );
-    if response.changed() {
-        action.typing = true;
-    }
-    if send_enter {
-        action.send = true;
-    }
+        let (outer, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), box_h), Sense::hover());
+        let rect = Rect::from_min_max(
+            Pos2::new(outer.min.x + padding, outer.min.y),
+            Pos2::new(
+                (outer.max.x - padding).max(outer.min.x + padding + 80.0),
+                outer.max.y,
+            ),
+        );
+        ui.painter().rect_filled(
+            rect,
+            theme.radius(m.radius_modal),
+            theme.palette.bg_composer.0,
+        );
 
-    // Character counter once the message gets long.
-    let len = text.chars().count();
-    if len > 1800 {
-        let center = Pos2::new(rect.max.x - 14.0, rect.min.y + 2.0);
-        let frac = (len as f32 / 2000.0).clamp(0.0, 1.0);
-        ui.painter()
-            .circle_filled(center, 10.0, theme.palette.bg_composer.0);
-        ui.painter()
-            .circle_stroke(center, 8.5, Stroke::new(2.0, theme.overlay(0.25)));
-        ui.painter().text(
-            center,
-            Align2::CENTER_CENTER,
-            format!("{}", 2000i32 - len as i32),
-            FontId::proportional(9.0),
-            if frac > 0.9 {
-                theme.palette.danger.0
+        // Plus button (attach files).
+        let plus_center = Pos2::new(rect.min.x + 16.0 + 12.0, rect.center().y);
+        let plus_rect = Rect::from_center_size(plus_center, Vec2::splat(28.0));
+        let plus_resp = ui.interact(
+            plus_rect,
+            ui.scope_id().with("composer-plus"),
+            Sense::click(),
+        );
+        ui.painter().circle_filled(
+            plus_rect.center(),
+            12.0,
+            if plus_resp.hovered() {
+                theme.text_strong()
             } else {
-                theme.palette.text_faint.0
+                theme.palette.text_muted.alpha(0.85)
             },
         );
-    }
+        icons::draw(
+            ui.painter(),
+            Rect::from_center_size(plus_rect.center(), Vec2::splat(16.0)),
+            Icon::Plus,
+            theme.palette.bg_composer.0,
+        );
+        if plus_resp.on_hover_text("Прикрепить файл").clicked() {
+            action.attach_files = true;
+        }
+
+        // Right-hand tools: emoji picker + visual buttons.
+        let mut x = rect.max.x - 12.0;
+        let mut emoji_just_toggled = false;
+        for icon in [Icon::Smile, Icon::Sticker, Icon::Gif, Icon::Gift] {
+            x -= 24.0;
+            let r = Rect::from_min_size(Pos2::new(x, rect.center().y - 12.0), Vec2::splat(24.0));
+            let resp = ui.interact(r, ui.scope_id().with(icon as u8), Sense::click());
+            let active = icon == Icon::Smile && *emoji_picker_open;
+            icons::draw(
+                ui.painter(),
+                r,
+                icon,
+                if resp.hovered() || active {
+                    theme.text_strong()
+                } else {
+                    theme.palette.text_muted.0
+                },
+            );
+            if icon == Icon::Smile && resp.on_hover_text("Эмодзи").clicked() {
+                *emoji_picker_open = !*emoji_picker_open;
+                action.toggle_emoji_picker = true;
+                emoji_just_toggled = *emoji_picker_open;
+            }
+            x -= 6.0;
+        }
+
+        let mut emoji_inserted = false;
+        if *emoji_picker_open {
+            let picker_w = 236.0;
+            let screen = ui.ctx().content_rect();
+            let anchor_x = rect.max.x.clamp(
+                (screen.min.x + picker_w).min(screen.max.x),
+                screen.max.x - 4.0,
+            );
+            let anchor_y = (rect.min.y - 6.0)
+                .clamp((screen.min.y + 84.0).min(screen.max.y), screen.max.y - 4.0);
+            let area_resp = egui::Area::new(egui::Id::unique("composer-emoji-popup"))
+                .pivot(Align2::RIGHT_BOTTOM)
+                .fixed_pos(Pos2::new(anchor_x, anchor_y))
+                .order(egui::Order::Foreground)
+                .show(ui.ctx(), |ui| {
+                    egui::Frame::NONE
+                        .fill(theme.floating())
+                        .stroke(Stroke::new(1.0, theme.palette.border.0))
+                        .corner_radius(theme.radius(8.0))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.set_max_width(picker_w - 16.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+                                for emoji in COMPOSER_EMOJIS {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(RichText::new(*emoji).size(16.0))
+                                                .fill(Color32::TRANSPARENT)
+                                                .stroke(Stroke::NONE),
+                                        )
+                                        .clicked()
+                                    {
+                                        insert_at_text_cursor(ui.ctx(), edit_id, text, emoji);
+                                        emoji_inserted = true;
+                                        *emoji_picker_open = false;
+                                    }
+                                }
+                            });
+                        });
+                })
+                .response;
+
+            if !emoji_just_toggled && area_resp.clicked_elsewhere() {
+                *emoji_picker_open = false;
+            }
+            if *emoji_picker_open
+                && !egui::Popup::is_any_open(ui.ctx())
+                && ui
+                    .ctx()
+                    .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                *emoji_picker_open = false;
+            }
+        }
+
+        // Intercept unmodified Enter before TextEdit::multiline inserts a newline.
+        let has_focus = !overlay_blocks_input && ui.ctx().memory(|m| m.has_focus(edit_id));
+        let send_enter = !overlay_blocks_input
+            && has_focus
+            && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+
+        let edit_left = plus_rect.max.x + 8.0;
+        let edit_rect = Rect::from_min_max(
+            Pos2::new(edit_left, rect.min.y + 8.0),
+            Pos2::new((x + 2.0).max(edit_left + 60.0), rect.max.y - 6.0),
+        );
+        let mut edit_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(edit_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        let response = edit_ui.add(
+            egui::TextEdit::multiline(text)
+                .id(edit_id)
+                .desired_rows(lines)
+                .hint_text(RichText::new(placeholder).color(theme.palette.text_faint.alpha(0.9)))
+                .desired_width(f32::INFINITY)
+                .frame(egui::Frame::NONE)
+                .text_color(theme.text_strong())
+                .font(FontId::proportional(m.font_body)),
+        );
+        if emoji_inserted {
+            response.request_focus();
+        }
+        if response.changed() {
+            action.typing = true;
+        }
+        if send_enter {
+            action.send = true;
+        }
+
+        // Character counter once the message gets long.
+        let len = text.chars().count();
+        if len > 1800 {
+            let center = Pos2::new(rect.max.x - 14.0, rect.min.y + 2.0);
+            let frac = (len as f32 / 2000.0).clamp(0.0, 1.0);
+            ui.painter()
+                .circle_filled(center, 10.0, theme.palette.bg_composer.0);
+            ui.painter()
+                .circle_stroke(center, 8.5, Stroke::new(2.0, theme.overlay(0.25)));
+            ui.painter().text(
+                center,
+                Align2::CENTER_CENTER,
+                format!("{}", 2000i32 - len as i32),
+                FontId::proportional(9.0),
+                if frac > 0.9 {
+                    theme.palette.danger.0
+                } else {
+                    theme.palette.text_faint.0
+                },
+            );
+        }
+    });
 
     action
+}
+
+fn insert_at_text_cursor(ctx: &egui::Context, edit_id: egui::Id, text: &mut String, insert: &str) {
+    if let Some(mut state) = egui::TextEdit::load_state(ctx, edit_id) {
+        if let Some(range) = state.cursor.char_range() {
+            let start_char: usize = range.primary.index.min(range.secondary.index).into();
+            let end_char: usize = range.primary.index.max(range.secondary.index).into();
+            let char_to_byte = |target: usize| -> usize {
+                text.char_indices()
+                    .nth(target)
+                    .map(|(b, _)| b)
+                    .unwrap_or(text.len())
+            };
+            let byte_start = char_to_byte(start_char);
+            let byte_end = char_to_byte(end_char);
+            text.replace_range(byte_start..byte_end, insert);
+            let new_char_idx = start_char + insert.chars().count();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(
+                    egui::text::CCursor::new(new_char_idx),
+                )));
+            state.store(ctx, edit_id);
+            return;
+        }
+    }
+    text.push_str(insert);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_ui_cleared(
+        ctx: &egui::Context,
+        raw_input: egui::RawInput,
+        f: impl FnMut(&mut egui::Ui),
+    ) -> egui::FullOutput {
+        let mut out = ctx.run_ui(raw_input, f);
+        out.textures_delta.clear();
+        out
+    }
+
+    fn sample_msg(id: u64, author_id: u64, content: &str) -> Message {
+        Message {
+            id: Id(id),
+            channel_id: Id(100),
+            author: User {
+                id: Id(author_id),
+                username: format!("user{author_id}"),
+                ..Default::default()
+            },
+            content: content.into(),
+            timestamp: "2026-01-01T12:00:00.000Z".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn emoji_picker_inserts_at_cursor_preserves_focus_and_dismisses_cleanly() {
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        let theme = crate::theme::builtin_themes().into_iter().next().unwrap();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(700.0, 400.0));
+        let mut text = "hello world".to_string();
+        let mut emoji_open = false;
+        let edit_id = egui::Id::unique("nexus-composer-input");
+
+        // Frame 1: draw composer and place cursor at index 5 ("hello| world").
+        let mut composer_rect = Rect::NOTHING;
+        let _ = run_ui_cleared(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::Panel::bottom("c").exact_size(70.0).show(ui, |ui| {
+                    composer_rect = ui.available_rect_before_wrap();
+                    let _ = composer(
+                        ui,
+                        &theme,
+                        &mut text,
+                        "msg",
+                        None,
+                        None,
+                        &[],
+                        &mut emoji_open,
+                        false,
+                    );
+                });
+            },
+        );
+        if let Some(mut st) = egui::TextEdit::load_state(&ctx, edit_id) {
+            st.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+                egui::text::CCursor::new(5),
+            )));
+            st.store(&ctx, edit_id);
+        }
+
+        // Frame 2 (+ sizing pass): open emoji picker and verify popup sits cleanly above composer without overlap.
+        emoji_open = true;
+        for _ in 0..2 {
+            let _ = run_ui_cleared(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::Panel::bottom("c").exact_size(70.0).show(ui, |ui| {
+                        composer_rect = ui.available_rect_before_wrap();
+                        let _ = composer(
+                            ui,
+                            &theme,
+                            &mut text,
+                            "msg",
+                            None,
+                            None,
+                            &[],
+                            &mut emoji_open,
+                            false,
+                        );
+                    });
+                },
+            );
+        }
+        let popup_layer = ctx
+            .memory(|m| {
+                m.areas()
+                    .visible_layer_ids()
+                    .into_iter()
+                    .find(|l| l.id == egui::Id::unique("composer-emoji-popup"))
+            })
+            .expect("emoji popup area should exist");
+        let popup_rect = ctx.memory(|m| m.area_rect(popup_layer.id)).unwrap();
+        assert!(
+            popup_rect.max.y <= composer_rect.min.y,
+            "emoji popup ({popup_rect:?}) must not overlap composer ({composer_rect:?})"
+        );
+
+        // Frame 3: click the first emoji inside the popup.
+        let first_emoji_pos = Pos2::new(popup_rect.min.x + 18.0, popup_rect.min.y + 18.0);
+        for pressed in [true, false] {
+            let mut click = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            click
+                .events
+                .push(egui::Event::PointerMoved(first_emoji_pos));
+            click.events.push(egui::Event::PointerButton {
+                pos: first_emoji_pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = run_ui_cleared(&ctx, click, |ui| {
+                egui::Panel::bottom("c").exact_size(70.0).show(ui, |ui| {
+                    let _ = composer(
+                        ui,
+                        &theme,
+                        &mut text,
+                        "msg",
+                        None,
+                        None,
+                        &[],
+                        &mut emoji_open,
+                        false,
+                    );
+                });
+            });
+        }
+        assert!(
+            text.starts_with("hello")
+                && text.ends_with(" world")
+                && text.len() > "hello world".len(),
+            "emoji should be inserted at cursor index 5, got: {text:?}"
+        );
+        assert!(!emoji_open);
+        assert!(
+            ctx.memory(|m| m.has_focus(edit_id)),
+            "composer input must keep focus after emoji insertion"
+        );
+
+        // Frame 4: reopen emoji picker and verify click-outside + Esc dismissal.
+        emoji_open = true;
+        let _ = run_ui_cleared(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                egui::Panel::bottom("c").exact_size(70.0).show(ui, |ui| {
+                    let _ = composer(
+                        ui,
+                        &theme,
+                        &mut text,
+                        "msg",
+                        None,
+                        None,
+                        &[],
+                        &mut emoji_open,
+                        false,
+                    );
+                });
+            },
+        );
+        let outside = Pos2::new(20.0, 20.0);
+        for pressed in [true, false] {
+            let mut click = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            click.events.push(egui::Event::PointerMoved(outside));
+            click.events.push(egui::Event::PointerButton {
+                pos: outside,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = run_ui_cleared(&ctx, click, |ui| {
+                egui::Panel::bottom("c").exact_size(70.0).show(ui, |ui| {
+                    let _ = composer(
+                        ui,
+                        &theme,
+                        &mut text,
+                        "msg",
+                        None,
+                        None,
+                        &[],
+                        &mut emoji_open,
+                        false,
+                    );
+                });
+            });
+        }
+        assert!(!emoji_open, "clicking outside should close emoji picker");
+    }
+
+    #[test]
+    fn floating_reaction_picker_and_context_menu_and_hover_toolbar() {
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        let theme = crate::theme::builtin_themes().into_iter().next().unwrap();
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(720.0, 460.0));
+        let me = User {
+            id: Id(1),
+            username: "me".into(),
+            ..Default::default()
+        };
+        let msgs = vec![
+            sample_msg(10, 1, "my own message"),
+            sample_msg(11, 2, "other user message"),
+        ];
+        let channel_names = HashMap::new();
+        let mut reaction_for: Option<Id> = Some(Id(10));
+        let mut ctx_menu: Option<(Id, Pos2)> = None;
+
+        // Open floating reaction picker on msg 10 and verify floating Area exists without shifting layout.
+        let _ = run_ui_cleared(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = messages(
+                    ui,
+                    &theme,
+                    Some(&me),
+                    &msgs,
+                    None,
+                    &channel_names,
+                    &[],
+                    &mut reaction_for,
+                    &mut ctx_menu,
+                    false,
+                    false,
+                    false,
+                    true,
+                    true,
+                    true,
+                    false,
+                    true,
+                );
+            },
+        );
+        let rp_layer = ctx
+            .memory(|m| {
+                m.areas()
+                    .visible_layer_ids()
+                    .into_iter()
+                    .find(|l| l.id == egui::Id::unique("message-reaction-picker"))
+            })
+            .expect("reaction picker must render as a floating Area");
+        let rp_rect = ctx.memory(|m| m.area_rect(rp_layer.id)).unwrap();
+        assert!(rp_rect.width() > 50.0);
+
+        // Press Escape to dismiss floating reaction picker.
+        let mut esc = egui::RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        esc.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = run_ui_cleared(&ctx, esc, |ui| {
+            let _ = messages(
+                ui,
+                &theme,
+                Some(&me),
+                &msgs,
+                None,
+                &channel_names,
+                &[],
+                &mut reaction_for,
+                &mut ctx_menu,
+                false,
+                false,
+                false,
+                true,
+                true,
+                true,
+                false,
+                true,
+            );
+        });
+        assert_eq!(reaction_for, None);
+
+        // Open right-click context menu on own message (Id(10)) and click "Ответить".
+        let row_pos = Pos2::new(140.0, 82.0);
+        for pressed in [true, false] {
+            let mut rclick = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            rclick.events.push(egui::Event::PointerMoved(row_pos));
+            rclick.events.push(egui::Event::PointerButton {
+                pos: row_pos,
+                button: egui::PointerButton::Secondary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = run_ui_cleared(&ctx, rclick, |ui| {
+                let _ = messages(
+                    ui,
+                    &theme,
+                    Some(&me),
+                    &msgs,
+                    None,
+                    &channel_names,
+                    &[],
+                    &mut reaction_for,
+                    &mut ctx_menu,
+                    false,
+                    false,
+                    false,
+                    true,
+                    true,
+                    true,
+                    false,
+                    true,
+                );
+            });
+        }
+        assert!(
+            ctx_menu.is_some(),
+            "secondary click on message row should open context menu"
+        );
+        // Run sizing pass frame for context menu area.
+        let _ = run_ui_cleared(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ui| {
+                let _ = messages(
+                    ui,
+                    &theme,
+                    Some(&me),
+                    &msgs,
+                    None,
+                    &channel_names,
+                    &[],
+                    &mut reaction_for,
+                    &mut ctx_menu,
+                    false,
+                    false,
+                    false,
+                    true,
+                    true,
+                    true,
+                    false,
+                    true,
+                );
+            },
+        );
+        let cm_layer = ctx
+            .memory(|m| {
+                m.areas()
+                    .visible_layer_ids()
+                    .into_iter()
+                    .find(|l| l.id == egui::Id::unique("message-context-menu"))
+            })
+            .expect("context menu Area should be visible");
+        let cm_rect = ctx.memory(|m| m.area_rect(cm_layer.id)).unwrap();
+        // Own message has 5 menu items -> taller than non-own.
+        assert!(cm_rect.height() > 120.0);
+
+        // Click the first menu item ("Ответить").
+        let reply_pos = Pos2::new(cm_rect.center().x, cm_rect.min.y + 18.0);
+        let mut got_reply = None;
+        for pressed in [true, false] {
+            let mut click = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            click.events.push(egui::Event::PointerMoved(reply_pos));
+            click.events.push(egui::Event::PointerButton {
+                pos: reply_pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = run_ui_cleared(&ctx, click, |ui| {
+                let act = messages(
+                    ui,
+                    &theme,
+                    Some(&me),
+                    &msgs,
+                    None,
+                    &channel_names,
+                    &[],
+                    &mut reaction_for,
+                    &mut ctx_menu,
+                    false,
+                    false,
+                    false,
+                    true,
+                    true,
+                    true,
+                    false,
+                    true,
+                );
+                if act.reply.is_some() {
+                    got_reply = act.reply;
+                }
+            });
+        }
+        assert_eq!(got_reply.map(|m| m.id), Some(Id(10)));
+        assert_eq!(ctx_menu, None);
+    }
 }

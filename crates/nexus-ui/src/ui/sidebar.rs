@@ -10,6 +10,7 @@ use eframe::egui::{
 use nexus_core::models::{Channel, ChannelKind, Guild, User};
 use nexus_core::Id;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 
 pub type VoiceUsersMap = HashMap<Id, Vec<(String, Option<String>, Status)>>;
 
@@ -60,7 +61,42 @@ fn guild_header(ui: &mut Ui, theme: &Theme, title: &str) -> egui::Response {
     response
 }
 
-fn category_header(ui: &mut Ui, theme: &Theme, name: &str, open: bool) -> (egui::Response, bool) {
+fn channel_label<'a>(channel: &'a Channel, buf: &'a mut String) -> &'a str {
+    if let Some(n) = channel.name.as_deref() {
+        return n;
+    }
+    if channel.recipients.is_empty() {
+        return "direct message";
+    }
+    buf.clear();
+    for (i, u) in channel.recipients.iter().enumerate() {
+        if i > 0 {
+            buf.push_str(", ");
+        }
+        buf.push_str(u.display_name());
+    }
+    buf.as_str()
+}
+
+fn user_avatar_url<'a>(user: &User, buf: &'a mut String) -> Option<&'a str> {
+    let hash = user.avatar.as_deref()?;
+    let ext = if hash.starts_with("a_") { "gif" } else { "png" };
+    buf.clear();
+    let _ = write!(
+        buf,
+        "https://cdn.discordapp.com/avatars/{}/{}.{ext}?size=96",
+        user.id, hash
+    );
+    Some(buf.as_str())
+}
+
+fn category_header(
+    ui: &mut Ui,
+    theme: &Theme,
+    name: &str,
+    open: bool,
+    upper_buf: &mut String,
+) -> (egui::Response, bool) {
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), 24.0), Sense::click());
     let painter = ui.painter();
@@ -82,10 +118,14 @@ fn category_header(ui: &mut Ui, theme: &Theme, name: &str, open: bool) -> (egui:
         },
         color,
     );
+    upper_buf.clear();
+    for ch in name.chars() {
+        upper_buf.extend(ch.to_uppercase());
+    }
     painter.text(
         Pos2::new(rect.min.x + 24.0, rect.center().y),
         Align2::LEFT_CENTER,
-        name.to_uppercase(),
+        upper_buf.as_str(),
         crate::ui::bold(12.0),
         color,
     );
@@ -165,6 +205,7 @@ fn channel_row(ui: &mut Ui, theme: &Theme, name: &str, style: RowStyle) -> (egui
     (response, clicked)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn dm_row(
     ui: &mut Ui,
     theme: &Theme,
@@ -173,6 +214,9 @@ fn dm_row(
     me: Option<&User>,
     presences: &HashMap<Id, Status>,
     unread: bool,
+    label_buf: &mut String,
+    sub_buf: &mut String,
+    url_buf: &mut String,
 ) -> (egui::Response, bool) {
     let m = &theme.metrics;
     let (rect, response) =
@@ -204,7 +248,7 @@ fn dm_row(
             theme.text_strong(),
         );
     }
-    let name = channel.label();
+    let name = channel_label(channel, label_buf);
     let other = channel
         .recipients
         .iter()
@@ -212,16 +256,16 @@ fn dm_row(
         .or_else(|| channel.recipients.first());
     let color = other
         .map(|u| chat::user_color(theme, u))
-        .unwrap_or_else(|| crate::ui::name_color(&name));
+        .unwrap_or_else(|| crate::ui::name_color(name));
 
     let avatar_center = Pos2::new(row.min.x + 16.0, row.center().y);
-    let avatar_url = other.and_then(|u| u.avatar_url(96));
+    let avatar_url = other.and_then(|u| user_avatar_url(u, url_buf));
     crate::ui::face(
         ui,
         Rect::from_center_size(avatar_center, Vec2::splat(32.0)),
-        &name,
+        name,
         color,
-        avatar_url.as_deref(),
+        avatar_url,
     );
     let status = other
         .and_then(|u| presences.get(&u.id).copied())
@@ -235,7 +279,7 @@ fn dm_row(
     painter.with_clip_rect(row).text(
         Pos2::new(row.min.x + 42.0, row.center().y),
         Align2::LEFT_CENTER,
-        &name,
+        name,
         FontId::proportional(m.font_channel - 1.0),
         if selected || response.hovered() || unread {
             theme.text_strong()
@@ -244,16 +288,17 @@ fn dm_row(
         },
     );
     if channel.recipients.len() > 1 {
-        let sub = channel
-            .recipients
-            .iter()
-            .map(|u| u.display_name().to_string())
-            .collect::<Vec<_>>()
-            .join(", ");
+        sub_buf.clear();
+        for (i, u) in channel.recipients.iter().enumerate() {
+            if i > 0 {
+                sub_buf.push_str(", ");
+            }
+            sub_buf.push_str(u.display_name());
+        }
         painter.with_clip_rect(row).text(
             Pos2::new(row.min.x + 42.0, row.center().y + 11.0),
             Align2::LEFT_CENTER,
-            sub,
+            sub_buf.as_str(),
             FontId::proportional(11.0),
             theme.palette.text_faint.0,
         );
@@ -323,12 +368,15 @@ pub fn sidebar(
 
     ui.vertical(|ui| {
         ui.set_width(ui.available_width());
-        let title = guild
-            .map(|g| g.name.clone())
-            .unwrap_or_else(|| "Личные сообщения".into());
-        if guild_header(ui, theme, &title).clicked() {
+        let title = guild.map(|g| g.name.as_str()).unwrap_or("Личные сообщения");
+        if guild_header(ui, theme, title).clicked() {
             action.open_guild_menu = true;
         }
+
+        let mut label_buf = String::new();
+        let mut sub_buf = String::new();
+        let mut url_buf = String::new();
+        let mut upper_buf = String::new();
 
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
@@ -379,9 +427,14 @@ pub fn sidebar(
                             me,
                             presences,
                             unread.contains(&channel.id),
+                            &mut label_buf,
+                            &mut sub_buf,
+                            &mut url_buf,
                         );
-                        if let Some(name) = channel.name.as_deref() {
-                            response.on_hover_text(name);
+                        if response.hovered() {
+                            if let Some(name) = channel.name.as_deref() {
+                                response.on_hover_text(name);
+                            }
                         }
                         if clicked {
                             action.select_dm = Some(channel.id);
@@ -405,16 +458,19 @@ pub fn sidebar(
                             ChannelKind::Category => {
                                 ui.add_space(12.0);
                                 let open = !collapsed.contains(&channel.id);
+                                let label = channel_label(channel, &mut label_buf);
                                 let (resp, clicked) =
-                                    category_header(ui, theme, &channel.label(), open);
+                                    category_header(ui, theme, label, open, &mut upper_buf);
                                 if clicked {
                                     action.toggle_category = Some(channel.id);
                                 }
-                                resp.on_hover_text(if open {
-                                    "Свернуть"
-                                } else {
-                                    "Развернуть"
-                                });
+                                if resp.hovered() {
+                                    resp.on_hover_text(if open {
+                                        "Свернуть"
+                                    } else {
+                                        "Развернуть"
+                                    });
+                                }
                             }
                             ChannelKind::News | ChannelKind::Text | ChannelKind::Forum => {
                                 if channel
@@ -425,10 +481,11 @@ pub fn sidebar(
                                     continue;
                                 }
                                 let is_unread = unread.contains(&channel.id);
+                                let label = channel_label(channel, &mut label_buf);
                                 let (resp, clicked) = channel_row(
                                     ui,
                                     theme,
-                                    &channel.label(),
+                                    label,
                                     RowStyle {
                                         icon: if matches!(channel.kind(), ChannelKind::News) {
                                             Icon::Megaphone
@@ -444,7 +501,9 @@ pub fn sidebar(
                                 if clicked {
                                     action.select_channel = Some(channel.id);
                                 }
-                                resp.on_hover_text(channel.label());
+                                if resp.hovered() {
+                                    resp.on_hover_text(label);
+                                }
                             }
                             ChannelKind::Voice | ChannelKind::Stage => {
                                 if channel
@@ -455,10 +514,11 @@ pub fn sidebar(
                                     continue;
                                 }
                                 let connected = voice_channel == Some(channel.id);
+                                let label = channel_label(channel, &mut label_buf);
                                 let (resp, clicked) = channel_row(
                                     ui,
                                     theme,
-                                    &channel.label(),
+                                    label,
                                     RowStyle {
                                         icon: if matches!(channel.kind(), ChannelKind::Stage) {
                                             Icon::Stage
@@ -474,11 +534,13 @@ pub fn sidebar(
                                 if clicked {
                                     action.join_voice = Some(channel.id);
                                 }
-                                resp.on_hover_text(if connected {
-                                    "Подключено"
-                                } else {
-                                    "Войти в канал"
-                                });
+                                if resp.hovered() {
+                                    resp.on_hover_text(if connected {
+                                        "Подключено"
+                                    } else {
+                                        "Войти в канал"
+                                    });
+                                }
 
                                 let participants = voice_users
                                     .get(&channel.id)
@@ -564,4 +626,102 @@ pub fn sidebar(
 
     let _ = Stroke::NONE;
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidebar_renders_guild_and_dms_headless() {
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        let theme = crate::theme::builtin_themes().into_iter().next().unwrap();
+        let guild = Guild {
+            id: Id(1),
+            name: "Nexus".into(),
+            ..Default::default()
+        };
+        let channels = vec![
+            Channel {
+                id: Id(10),
+                kind_code: 4,
+                name: Some("Текстовые".into()),
+                ..Default::default()
+            },
+            Channel {
+                id: Id(11),
+                kind_code: 0,
+                name: Some("general".into()),
+                parent_id: Some(Id(10)),
+                ..Default::default()
+            },
+            Channel {
+                id: Id(12),
+                kind_code: 2,
+                name: Some("voice".into()),
+                parent_id: Some(Id(10)),
+                ..Default::default()
+            },
+        ];
+        let dms = vec![Channel {
+            id: Id(20),
+            kind_code: 1,
+            recipients: vec![User {
+                id: Id(50),
+                username: "alice".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        let collapsed = HashSet::new();
+        let mut unread = HashSet::new();
+        unread.insert(Id(11));
+        let presences = HashMap::new();
+        let mut voice_users: VoiceUsersMap = HashMap::new();
+        voice_users.insert(Id(12), vec![("Alice".into(), None, Status::Online)]);
+
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(240.0, 480.0))),
+            ..Default::default()
+        };
+
+        let mut out_guild = ctx.run_ui(raw_input.clone(), |ui| {
+            sidebar(
+                ui,
+                &theme,
+                Some(&guild),
+                &channels,
+                &dms,
+                Some(Id(11)),
+                &collapsed,
+                &unread,
+                None,
+                &presences,
+                Some(Id(12)),
+                &voice_users,
+            );
+        });
+        out_guild.textures_delta.clear();
+        assert!(!out_guild.shapes.is_empty());
+
+        let mut out_dm = ctx.run_ui(raw_input, |ui| {
+            sidebar(
+                ui,
+                &theme,
+                None,
+                &[],
+                &dms,
+                Some(Id(20)),
+                &collapsed,
+                &unread,
+                None,
+                &presences,
+                None,
+                &voice_users,
+            );
+        });
+        out_dm.textures_delta.clear();
+        assert!(!out_dm.shapes.is_empty());
+    }
 }

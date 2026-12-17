@@ -164,13 +164,13 @@ fn inline_markdown(
     mentions: &[User],
     channel_names: &HashMap<Id, String>,
 ) -> Option<String> {
-    let chars: Vec<char> = text.chars().collect();
     let mut bold = false;
     let mut italic = false;
     let mut code = false;
-    let mut buffer = String::new();
     let mut first_url: Option<String> = None;
-    let mut i = 0;
+    let mut idx = 0usize;
+    let mut plain_start = 0usize;
+    let bytes = text.as_bytes();
 
     #[derive(Clone, Copy)]
     struct StyleFlags {
@@ -179,20 +179,20 @@ fn inline_markdown(
         code: bool,
     }
 
-    fn flush(
+    fn flush_slice(
         job: &mut egui::text::LayoutJob,
-        buffer: &mut String,
+        slice: &str,
         base: &egui::TextFormat,
         theme: &Theme,
         flags: StyleFlags,
         first_url: &mut Option<String>,
     ) {
-        if buffer.is_empty() {
+        if slice.is_empty() {
             return;
         }
         if !flags.code {
             // Split inline URLs out of plain text segments so links render properly even mid-sentence.
-            let mut rest = buffer.as_str();
+            let mut rest = slice;
             while let Some((start, end)) = detect_url(rest) {
                 if start > 0 {
                     append_styled(job, &rest[..start], base, theme, flags, false);
@@ -207,11 +207,9 @@ fn inline_markdown(
             if !rest.is_empty() {
                 append_styled(job, rest, base, theme, flags, false);
             }
-            buffer.clear();
             return;
         }
-        append_styled(job, buffer, base, theme, flags, false);
-        buffer.clear();
+        append_styled(job, slice, base, theme, flags, false);
     }
 
     fn append_styled(
@@ -243,70 +241,116 @@ fn inline_markdown(
         job.append(slice, 0.0, format);
     }
 
-    while i < chars.len() {
-        let c = chars[i];
+    while idx < text.len() {
+        let b = bytes[idx];
         let flags = StyleFlags { bold, italic, code };
-        if c == '*' && i + 1 < chars.len() && chars[i + 1] == '*' {
-            flush(job, &mut buffer, base, theme, flags, &mut first_url);
+        if b == b'*' && bytes.get(idx + 1) == Some(&b'*') {
+            flush_slice(
+                job,
+                &text[plain_start..idx],
+                base,
+                theme,
+                flags,
+                &mut first_url,
+            );
             bold = !bold;
-            i += 2;
+            idx += 2;
+            plain_start = idx;
             continue;
         }
-        if c == '*' || (c == '_' && !chars.get(i + 1).is_some_and(|n| n.is_alphanumeric())) {
-            flush(job, &mut buffer, base, theme, flags, &mut first_url);
+        if b == b'*'
+            || (b == b'_'
+                && !text[idx + 1..]
+                    .chars()
+                    .next()
+                    .is_some_and(|n| n.is_alphanumeric()))
+        {
+            flush_slice(
+                job,
+                &text[plain_start..idx],
+                base,
+                theme,
+                flags,
+                &mut first_url,
+            );
             italic = !italic;
-            i += 1;
+            idx += 1;
+            plain_start = idx;
             continue;
         }
-        if c == '`' {
-            flush(job, &mut buffer, base, theme, flags, &mut first_url);
+        if b == b'`' {
+            flush_slice(
+                job,
+                &text[plain_start..idx],
+                base,
+                theme,
+                flags,
+                &mut first_url,
+            );
             code = !code;
-            i += 1;
+            idx += 1;
+            plain_start = idx;
             continue;
         }
-        if c == '<' && !code {
-            if let Some(end) = chars[i..].iter().position(|&x| x == '>') {
-                let inner: String = chars[i + 1..i + end].iter().collect();
-                let rendered = if let Some(rest) = inner.strip_prefix('@') {
-                    let raw_id = rest.trim_start_matches('!');
-                    let label = raw_id
-                        .parse::<u64>()
-                        .ok()
-                        .and_then(|id| mentions.iter().find(|u| u.id.0 == id))
-                        .map(|u| format!("@{}", u.display_name()))
-                        .unwrap_or_else(|| "@user".to_string());
-                    Some((label, theme.palette.accent_hover.0))
-                } else if let Some(rest) = inner.strip_prefix('#') {
-                    let label = rest
-                        .parse::<u64>()
-                        .ok()
-                        .and_then(|id| channel_names.get(&Id(id)))
-                        .map(|name| format!("#{name}"))
-                        .unwrap_or_else(|| "#channel".to_string());
-                    Some((label, theme.palette.accent_hover.0))
-                } else if inner.starts_with(':') || inner.starts_with("a:") {
-                    let name = inner.split(':').nth(1).unwrap_or("emoji");
-                    Some((format!(":{name}:"), theme.palette.warning.0))
-                } else {
-                    None
-                };
+        if b == b'<' && !code {
+            if let Some(rel_end) = text[idx + 1..].find('>') {
+                let inner = &text[idx + 1..idx + 1 + rel_end];
+                let rendered: Option<(std::borrow::Cow<'static, str>, Color32)> =
+                    if let Some(rest) = inner.strip_prefix('@') {
+                        let raw_id = rest.trim_start_matches('!');
+                        let label = raw_id
+                            .parse::<u64>()
+                            .ok()
+                            .and_then(|id| mentions.iter().find(|u| u.id.0 == id))
+                            .map(|u| std::borrow::Cow::Owned(format!("@{}", u.display_name())))
+                            .unwrap_or(std::borrow::Cow::Borrowed("@user"));
+                        Some((label, theme.palette.accent_hover.0))
+                    } else if let Some(rest) = inner.strip_prefix('#') {
+                        let label = rest
+                            .parse::<u64>()
+                            .ok()
+                            .and_then(|id| channel_names.get(&Id(id)))
+                            .map(|name| std::borrow::Cow::Owned(format!("#{name}")))
+                            .unwrap_or(std::borrow::Cow::Borrowed("#channel"));
+                        Some((label, theme.palette.accent_hover.0))
+                    } else if inner.starts_with(':') || inner.starts_with("a:") {
+                        let name = inner.split(':').nth(1).unwrap_or("emoji");
+                        Some((
+                            std::borrow::Cow::Owned(format!(":{name}:")),
+                            theme.palette.warning.0,
+                        ))
+                    } else {
+                        None
+                    };
                 if let Some((label, color)) = rendered {
-                    flush(job, &mut buffer, base, theme, flags, &mut first_url);
+                    flush_slice(
+                        job,
+                        &text[plain_start..idx],
+                        base,
+                        theme,
+                        flags,
+                        &mut first_url,
+                    );
                     let mut format = base.clone();
                     format.color = color;
                     format.background = theme.palette.mention_bg.alpha(0.55);
                     job.append(&label, 0.0, format);
-                    i += end + 1;
+                    idx += 1 + rel_end + 1;
+                    plain_start = idx;
                     continue;
                 }
             }
         }
-        buffer.push(c);
-        i += 1;
+        let ch_len = if b < 0x80 {
+            1
+        } else {
+            text[idx..].chars().next().map_or(1, char::len_utf8)
+        };
+        idx += ch_len;
     }
-    flush(
+    flush_slice(
         job,
-        &mut buffer,
+        &text[plain_start..],
         base,
         theme,
         StyleFlags { bold, italic, code },
@@ -316,11 +360,22 @@ fn inline_markdown(
 }
 
 fn detect_url(s: &str) -> Option<(usize, usize)> {
-    let lower = s.to_lowercase();
-    let start = ["https://", "http://"]
-        .iter()
-        .filter_map(|prefix| lower.find(prefix))
-        .min()?;
+    let bytes = s.as_bytes();
+    let mut start = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'h' || bytes[i] == b'H' {
+            let tail = &bytes[i..];
+            if (tail.len() >= 8 && tail[..8].eq_ignore_ascii_case(b"https://"))
+                || (tail.len() >= 7 && tail[..7].eq_ignore_ascii_case(b"http://"))
+            {
+                start = Some(i);
+                break;
+            }
+        }
+        i += 1;
+    }
+    let start = start?;
     let end = s[start..]
         .find(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '>' | '"' | '\''))
         .map(|rel| start + rel)
@@ -359,21 +414,17 @@ pub fn day_divider(ui: &mut Ui, theme: &Theme, label: &str) {
         Stroke::new(1.0, theme.palette.border.alpha(0.5)),
     );
     let font = FontId::proportional(theme.metrics.font_small - 0.5);
-    let galley =
-        painter.layout_no_wrap(label.to_string(), font.clone(), theme.palette.text_faint.0);
+    let galley = painter.layout_no_wrap(label.to_string(), font, theme.palette.text_faint.0);
     let pill_w = galley.size().x + 18.0;
     painter.rect_filled(
         egui::Rect::from_center_size(rect.center(), Vec2::new(pill_w, 16.0)),
         egui::CornerRadius::same(8),
         theme.palette.bg_panel.0,
     );
-    painter.text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        label,
-        font,
-        theme.palette.text_faint.0,
-    );
+    let text_pos = egui::Align2::CENTER_CENTER
+        .anchor_size(rect.center(), galley.size())
+        .min;
+    painter.galley(text_pos, galley, theme.palette.text_faint.0);
 }
 
 #[cfg(test)]
@@ -394,6 +445,100 @@ mod tests {
     fn url_detection() {
         assert_eq!(detect_url("see https://example.com!"), Some((4, 24)));
         assert_eq!(detect_url("see https://example.com ok"), Some((4, 23)));
+        assert_eq!(detect_url("Case HTTPS://Example.COM/Path)"), Some((5, 29)));
+        assert_eq!(detect_url("HTTP://abc.xyz/1"), Some((0, 16)));
+        assert!(detect_url("http://a").is_none());
         assert!(detect_url("no link here").is_none());
+    }
+
+    #[test]
+    fn url_detection_utf8_expanding_lowercase_edge_case() {
+        // 'İ' (U+0130) is 2 bytes in UTF-8 and expands to 3 bytes under to_lowercase().
+        // ASCII case-insensitive scanning must return exact UTF-8 byte offsets into the original &str.
+        let s = "İ привет https://example.org/тест ok";
+        let (start, end) = detect_url(s).expect("url found");
+        assert_eq!(&s[start..end], "https://example.org/тест");
+    }
+
+    #[test]
+    fn inline_markdown_parity_and_utf8() {
+        let theme = crate::theme::builtin_themes().into_iter().next().unwrap();
+        let base = egui::TextFormat::default();
+        let mentions = vec![User {
+            id: Id(42),
+            username: "alisa".into(),
+            global_name: Some("Алиса".into()),
+            ..Default::default()
+        }];
+        let mut channel_names = HashMap::new();
+        channel_names.insert(Id(99), "общий".to_string());
+
+        let mut job = egui::text::LayoutJob::default();
+        let line = "Привет **мир** *курс* _слово_не_курсив _вот_ `код https://no.link` <@!42> <#99> <a:wave:1> <unknown> https://nexus.example/a";
+        let first_url = inline_markdown(&mut job, line, &theme, &base, &mentions, &channel_names);
+
+        assert_eq!(first_url.as_deref(), Some("https://nexus.example/a"));
+        assert!(job.text.contains("мир"));
+        assert!(job.text.contains("курс"));
+        assert!(job.text.contains("слово_не_курсив"));
+        assert!(job.text.contains("вот"));
+        assert!(job.text.contains("@Алиса"));
+        assert!(job.text.contains("#общий"));
+        assert!(job.text.contains(":wave:"));
+        assert!(job.text.contains("<unknown>"));
+        assert!(!job.text.contains("**"));
+
+        // Verify bold, italic, code, mention, and link sections received distinct formatting.
+        let sec_str =
+            |s: &egui::text::LayoutSection| &job.text[s.byte_range.start.0..s.byte_range.end.0];
+        let has_bold = job
+            .sections
+            .iter()
+            .any(|s| sec_str(s) == "мир" && s.format.extra_letter_spacing > 0.0);
+        let has_italic = job
+            .sections
+            .iter()
+            .any(|s| sec_str(s) == "курс" && s.format.italics);
+        let has_code = job.sections.iter().any(|s| {
+            sec_str(s) == "код https://no.link" && s.format.background != Color32::TRANSPARENT
+        });
+        let has_link = job
+            .sections
+            .iter()
+            .any(|s| sec_str(s) == "https://nexus.example/a" && s.format.underline != Stroke::NONE);
+        assert!(has_bold);
+        assert!(has_italic);
+        assert!(has_code);
+        assert!(has_link);
+    }
+
+    #[test]
+    fn format_1000_messages_sanity_timing() {
+        let theme = crate::theme::builtin_themes().into_iter().next().unwrap();
+        let base = egui::TextFormat::default();
+        let mentions = vec![User {
+            id: Id(7),
+            username: "bob".into(),
+            global_name: Some("Боб".into()),
+            ..Default::default()
+        }];
+        let mut channel_names = HashMap::new();
+        channel_names.insert(Id(10), "general".to_string());
+        let sample = "Сообщение с **жирным**, *курсивом*, `кодом`, <@7>, <#10> и https://example.com/path?x=1";
+
+        let start = std::time::Instant::now();
+        let mut total_sections = 0usize;
+        for _ in 0..1000 {
+            let mut job = egui::text::LayoutJob::default();
+            let url = inline_markdown(&mut job, sample, &theme, &base, &mentions, &channel_names);
+            assert!(url.is_some());
+            total_sections += job.sections.len();
+        }
+        let elapsed = start.elapsed();
+        assert!(total_sections >= 5000);
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "1000 markdown parses took too long: {elapsed:?}"
+        );
     }
 }

@@ -22,6 +22,26 @@ pub enum AuthScheme {
     Bot,
 }
 
+const MAX_RATE_LIMIT_BUCKETS: usize = 512;
+const MAX_RATE_LIMIT_SECS: f64 = 3600.0;
+
+fn parse_duration_secs(secs: f64) -> Option<Duration> {
+    if secs.is_finite() && secs >= 0.0 {
+        Some(Duration::from_secs_f64(secs.min(MAX_RATE_LIMIT_SECS)))
+    } else {
+        None
+    }
+}
+
+fn parse_retry_after_secs(body_retry: Option<f64>, header_retry: Option<f64>) -> Duration {
+    let secs = body_retry
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .or_else(|| header_retry.filter(|v| v.is_finite() && *v >= 0.0))
+        .unwrap_or(1.0)
+        .clamp(0.05, MAX_RATE_LIMIT_SECS);
+    Duration::from_secs_f64(secs)
+}
+
 /// The rate-limit bucket for one route.
 #[derive(Clone, Copy)]
 struct Bucket {
@@ -37,7 +57,9 @@ struct LimiterState {
 }
 
 /// Route-aware rate limiter. Discord buckets by method + path with ids collapsed
-/// into `:id` placeholders, which is exactly what `route_key` produces.
+/// into `:id` placeholders, which `route_key` produces, and `bucket_key` extends
+/// with major parameter separation (`channels/{id}`, `guilds/{id}`, `webhooks/{id}`)
+/// and reaction emoji collapsing.
 ///
 /// The state never needs `unwrap`: a poisoned mutex only means some other task
 /// panicked while holding it, and the bucket map is still perfectly readable.
@@ -56,6 +78,7 @@ impl RateLimiter {
         })
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn route_key(method: &Method, route: &str) -> String {
         let mut key = String::with_capacity(route.len() + 8);
         key.push_str(method.as_str());
@@ -74,12 +97,70 @@ impl RateLimiter {
         key
     }
 
+    /// Bucket key that preserves Discord major parameters (`channels/{id}`,
+    /// `guilds/{id}`, `webhooks/{id}`) while collapsing minor numeric IDs and
+    /// reaction emoji path segments.
+    fn bucket_key(method: &Method, route: &str) -> String {
+        let mut key = String::with_capacity(route.len() + 8);
+        key.push_str(method.as_str());
+        key.push(' ');
+        let mut prev: Option<&str> = None;
+        for raw_segment in route.trim_start_matches('/').split('/') {
+            let segment = raw_segment.split('?').next().unwrap_or(raw_segment);
+            if segment.is_empty() {
+                continue;
+            }
+            key.push('/');
+            if prev == Some("reactions") {
+                key.push_str(":emoji");
+            } else if segment.bytes().all(|b| b.is_ascii_digit()) {
+                if matches!(prev, Some("channels" | "guilds" | "webhooks")) {
+                    key.push_str(segment);
+                } else {
+                    key.push_str(":id");
+                }
+            } else {
+                key.push_str(segment);
+            }
+            prev = Some(segment);
+        }
+        key
+    }
+
+    fn prune_expired(buckets: &mut HashMap<String, Bucket>, now: Instant) {
+        buckets.retain(|_, b| b.reset_at > now);
+    }
+
+    fn insert_bucket(
+        buckets: &mut HashMap<String, Bucket>,
+        now: Instant,
+        key: &str,
+        bucket: Bucket,
+    ) {
+        if buckets.len() >= 64 {
+            Self::prune_expired(buckets, now);
+        }
+        if buckets.len() >= MAX_RATE_LIMIT_BUCKETS && !buckets.contains_key(key) {
+            if let Some(oldest_key) = buckets
+                .iter()
+                .min_by_key(|(_, b)| b.reset_at)
+                .map(|(k, _)| k.clone())
+            {
+                buckets.remove(&oldest_key);
+            }
+        }
+        buckets.insert(key.to_string(), bucket);
+    }
+
     /// Wait until the caller is allowed to make one request on `key`.
     async fn acquire(&self, key: &str) {
         loop {
             let wait = {
                 let mut state = self.state();
                 let now = Instant::now();
+                if state.buckets.len() >= 64 {
+                    Self::prune_expired(&mut state.buckets, now);
+                }
                 if let Some(until) = state.global_until {
                     if now < until {
                         Some(until - now)
@@ -92,12 +173,12 @@ impl RateLimiter {
                 }
                 .or_else(|| match state.buckets.get_mut(key) {
                     None => None,
-                    Some(bucket) if bucket.remaining > 0 => {
-                        bucket.remaining -= 1;
-                        None
-                    }
                     Some(bucket) if now >= bucket.reset_at => {
                         state.buckets.remove(key);
+                        None
+                    }
+                    Some(bucket) if bucket.remaining > 0 => {
+                        bucket.remaining -= 1;
                         None
                     }
                     Some(bucket) => Some(bucket.reset_at - now),
@@ -122,33 +203,61 @@ impl RateLimiter {
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.parse::<f64>().ok())
         };
-        let remaining = get("x-ratelimit-remaining").map(|v| v as u32);
-        let reset_after = get("x-ratelimit-reset-after").map(Duration::from_secs_f64);
+        let remaining = get("x-ratelimit-remaining")
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .map(|v| v.min(u32::MAX as f64) as u32);
+        let reset_after = get("x-ratelimit-reset-after").and_then(parse_duration_secs);
         let global = headers
             .get("x-ratelimit-global")
             .and_then(|v| v.to_str().ok())
-            .map(|v| v == "true")
+            .map(|v| v.eq_ignore_ascii_case("true"))
             .unwrap_or(false);
 
         let mut state = self.state();
+        let now = Instant::now();
         if global {
             let secs = reset_after.unwrap_or(Duration::from_secs(1));
-            state.global_until = Some(Instant::now() + secs);
+            let until = now + secs;
+            state.global_until = Some(match state.global_until {
+                Some(prev) => prev.max(until),
+                None => until,
+            });
             return;
         }
         if let (Some(remaining), Some(reset_after)) = (remaining, reset_after) {
-            state.buckets.insert(
-                key.to_string(),
+            Self::insert_bucket(
+                &mut state.buckets,
+                now,
+                key,
                 Bucket {
                     remaining,
-                    reset_at: Instant::now() + reset_after,
+                    reset_at: now + reset_after,
                 },
             );
         }
     }
 
-    fn force_wait(&self, d: Duration) {
-        self.state().global_until = Some(Instant::now() + d);
+    fn handle_429(&self, key: &str, retry_after: Duration, global: bool) {
+        let mut state = self.state();
+        let now = Instant::now();
+        let clamped = retry_after.min(Duration::from_secs_f64(MAX_RATE_LIMIT_SECS));
+        let until = now + clamped;
+        if global {
+            state.global_until = Some(match state.global_until {
+                Some(prev) => prev.max(until),
+                None => until,
+            });
+            return;
+        }
+        Self::insert_bucket(
+            &mut state.buckets,
+            now,
+            key,
+            Bucket {
+                remaining: 0,
+                reset_at: until,
+            },
+        );
     }
 }
 
@@ -278,7 +387,7 @@ impl Rest {
         body: Option<&Value>,
         files: Option<(&[UploadFile], &Value)>,
     ) -> Result<T> {
-        let key = RateLimiter::route_key(&method, route);
+        let key = RateLimiter::bucket_key(&method, route);
         let url = format!("{API}{route}");
 
         for attempt in 0..4u32 {
@@ -314,15 +423,39 @@ impl Rest {
             self.limiter.observe(&key, resp.headers());
 
             if status == StatusCode::TOO_MANY_REQUESTS {
-                let retry_after = resp
+                let header_global = resp
+                    .headers()
+                    .get("x-ratelimit-global")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| v.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false);
+                let header_retry = resp
                     .headers()
                     .get("retry-after")
+                    .or_else(|| resp.headers().get("x-ratelimit-reset-after"))
                     .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.parse::<f64>().ok())
-                    .unwrap_or(1.0);
-                warn!(route, retry_after, "429 from discord, backing off");
-                self.limiter
-                    .force_wait(Duration::from_secs_f64(retry_after.max(0.05)));
+                    .and_then(|v| v.parse::<f64>().ok());
+                let body_bytes = resp.bytes().await.unwrap_or_default();
+                let body_json = serde_json::from_slice::<Value>(&body_bytes).ok();
+                let body_global = body_json
+                    .as_ref()
+                    .and_then(|v| v.get("global"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let body_retry = body_json
+                    .as_ref()
+                    .and_then(|v| v.get("retry_after"))
+                    .and_then(|v| v.as_f64());
+
+                let is_global = header_global || body_global;
+                let retry_after = parse_retry_after_secs(body_retry, header_retry);
+                warn!(
+                    route,
+                    retry_after_secs = retry_after.as_secs_f64(),
+                    global = is_global,
+                    "429 from discord, backing off"
+                );
+                self.limiter.handle_429(&key, retry_after, is_global);
                 continue;
             }
 
@@ -519,16 +652,18 @@ impl Rest {
 }
 
 fn encode_emoji(emoji: &str) -> String {
-    emoji
-        .bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
-                (b as char).to_string()
-            } else {
-                format!("%{b:02X}")
-            }
-        })
-        .collect()
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(emoji.len() * 3);
+    for b in emoji.bytes() {
+        if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
 }
 
 impl Message {
@@ -597,5 +732,176 @@ mod tests {
             RateLimiter::route_key(&Method::GET, "/channels/123456789/messages?limit=50"),
             "GET /channels/:id/messages"
         );
+    }
+
+    #[test]
+    fn bucket_key_preserves_major_params_and_collapses_minor_and_emojis() {
+        assert_eq!(
+            RateLimiter::bucket_key(&Method::GET, "/channels/111/messages?limit=50"),
+            "GET /channels/111/messages"
+        );
+        assert_eq!(
+            RateLimiter::bucket_key(&Method::GET, "/channels/222/messages?limit=50"),
+            "GET /channels/222/messages"
+        );
+        assert_eq!(
+            RateLimiter::bucket_key(&Method::PATCH, "/channels/111/messages/999"),
+            "PATCH /channels/111/messages/:id"
+        );
+        assert_eq!(
+            RateLimiter::bucket_key(&Method::GET, "/guilds/333/members?limit=1000"),
+            "GET /guilds/333/members"
+        );
+        assert_eq!(
+            RateLimiter::bucket_key(&Method::POST, "/webhooks/444/secret-token"),
+            "POST /webhooks/444/secret-token"
+        );
+        assert_eq!(
+            RateLimiter::bucket_key(
+                &Method::PUT,
+                "/channels/111/messages/999/reactions/%F0%9F%91%8D/@me"
+            ),
+            "PUT /channels/111/messages/:id/reactions/:emoji/@me"
+        );
+        assert_eq!(
+            RateLimiter::bucket_key(
+                &Method::PUT,
+                "/channels/111/messages/888/reactions/custom%3A123/@me"
+            ),
+            "PUT /channels/111/messages/:id/reactions/:emoji/@me"
+        );
+    }
+
+    #[test]
+    fn prunes_expired_buckets_and_bounds_map_size() {
+        let limiter = RateLimiter::default();
+        let now = Instant::now();
+        {
+            let mut state = limiter.state();
+            for i in 0..80 {
+                RateLimiter::insert_bucket(
+                    &mut state.buckets,
+                    now,
+                    &format!("GET /expired/{i}"),
+                    Bucket {
+                        remaining: 1,
+                        reset_at: now - Duration::from_secs(1),
+                    },
+                );
+            }
+            // Expired entries should have been pruned once size passed 64.
+            assert!(state.buckets.len() < 64);
+
+            // Live entries are bounded by MAX_RATE_LIMIT_BUCKETS.
+            for i in 0..(MAX_RATE_LIMIT_BUCKETS + 25) {
+                RateLimiter::insert_bucket(
+                    &mut state.buckets,
+                    now,
+                    &format!("GET /channels/{i}/messages"),
+                    Bucket {
+                        remaining: 5,
+                        reset_at: now + Duration::from_secs(60 + i as u64),
+                    },
+                );
+            }
+            assert_eq!(state.buckets.len(), MAX_RATE_LIMIT_BUCKETS);
+        }
+    }
+
+    #[tokio::test]
+    async fn per_route_429_does_not_block_other_routes_while_global_does() {
+        let limiter = RateLimiter::default();
+        let ch1 = RateLimiter::bucket_key(&Method::POST, "/channels/100/messages");
+        let ch2 = RateLimiter::bucket_key(&Method::POST, "/channels/200/messages");
+
+        // Per-route 429 on ch1 should NOT set global_until or block ch2.
+        limiter.handle_429(&ch1, Duration::from_secs(5), false);
+        assert!(limiter.state().global_until.is_none());
+
+        let ch2_fast = tokio::time::timeout(Duration::from_millis(50), limiter.acquire(&ch2)).await;
+        assert!(ch2_fast.is_ok(), "per-route 429 on ch1 must not block ch2");
+
+        let ch1_blocked =
+            tokio::time::timeout(Duration::from_millis(30), limiter.acquire(&ch1)).await;
+        assert!(ch1_blocked.is_err(), "per-route 429 must block ch1 itself");
+
+        // Global 429 MUST block unrelated routes too.
+        limiter.handle_429(&ch1, Duration::from_secs(5), true);
+        assert!(limiter.state().global_until.is_some());
+        let ch2_blocked =
+            tokio::time::timeout(Duration::from_millis(30), limiter.acquire(&ch2)).await;
+        assert!(ch2_blocked.is_err(), "global 429 must block ch2");
+    }
+
+    #[test]
+    fn encodes_emojis_without_loss() {
+        assert_eq!(encode_emoji("👍"), "%F0%9F%91%8D");
+        assert_eq!(encode_emoji("custom_1-2:999"), "custom_1-2%3A999");
+        assert_eq!(encode_emoji("abcXYZ_09-"), "abcXYZ_09-");
+    }
+
+    #[test]
+    fn ignores_non_finite_and_negative_ratelimit_durations_without_panicking() {
+        let limiter = RateLimiter::default();
+        let key = "GET /channels/1/messages";
+
+        for bad in ["-1.0", "NaN", "inf", "-inf"] {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
+            headers.insert("x-ratelimit-reset-after", HeaderValue::from_static(bad));
+            limiter.observe(key, &headers);
+            assert!(
+                !limiter.state().buckets.contains_key(key),
+                "invalid reset-after {bad:?} must not insert a bucket"
+            );
+
+            headers.insert("x-ratelimit-global", HeaderValue::from_static("true"));
+            limiter.observe(key, &headers);
+            assert!(
+                limiter.state().global_until.is_some(),
+                "global header with invalid reset-after {bad:?} must fall back safely"
+            );
+            limiter.state().global_until = None;
+        }
+
+        // Huge finite header is clamped to MAX_RATE_LIMIT_SECS without panicking.
+        let mut huge_headers = HeaderMap::new();
+        huge_headers.insert("x-ratelimit-remaining", HeaderValue::from_static("0"));
+        huge_headers.insert(
+            "x-ratelimit-reset-after",
+            HeaderValue::from_static("999999"),
+        );
+        limiter.observe(key, &huge_headers);
+        let bucket = limiter.state().buckets.get(key).copied().unwrap();
+        assert!(
+            bucket.reset_at <= Instant::now() + Duration::from_secs_f64(MAX_RATE_LIMIT_SECS + 1.0)
+        );
+
+        // retry_after sanitization for negative, NaN, inf, and huge values.
+        for bad in [-5.0_f64, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(
+                parse_retry_after_secs(Some(bad), None),
+                Duration::from_secs(1)
+            );
+            assert_eq!(
+                parse_retry_after_secs(None, Some(bad)),
+                Duration::from_secs(1)
+            );
+            assert_eq!(
+                parse_retry_after_secs(Some(bad), Some(2.5)),
+                Duration::from_secs_f64(2.5)
+            );
+        }
+        assert_eq!(
+            parse_retry_after_secs(Some(0.0), None),
+            Duration::from_secs_f64(0.05)
+        );
+        assert_eq!(
+            parse_retry_after_secs(Some(999999.0), None),
+            Duration::from_secs_f64(MAX_RATE_LIMIT_SECS)
+        );
+
+        limiter.handle_429(key, Duration::from_secs(100_000), false);
+        limiter.handle_429(key, Duration::from_secs(100_000), true);
     }
 }

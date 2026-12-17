@@ -131,6 +131,13 @@ impl Prefs {
         prefs
     }
 
+    pub fn parsed_read_marks(&self) -> std::collections::HashMap<nexus_core::Id, u64> {
+        self.read_marks
+            .iter()
+            .filter_map(|(k, &v)| k.parse::<u64>().ok().map(|id| (nexus_core::Id(id), v)))
+            .collect()
+    }
+
     pub fn save(&self) {
         let path = Self::path();
         if let Some(parent) = path.parent() {
@@ -336,5 +343,18 @@ mod tests {
         {
             assert!(decrypt_token("dpapi:not-valid-ciphertext").is_none());
         }
+    }
+
+    #[test]
+    fn read_marks_json_schema_and_parsed_mirror() {
+        let mut prefs = Prefs::default();
+        prefs.read_marks.insert("123456789".into(), 987654321);
+        prefs.read_marks.insert("invalid_key".into(), 42);
+        let json = serde_json::to_string(&prefs).unwrap();
+        let decoded: Prefs = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.read_marks.get("123456789"), Some(&987654321));
+        let parsed = decoded.parsed_read_marks();
+        assert_eq!(parsed.get(&nexus_core::Id(123456789)), Some(&987654321));
+        assert_eq!(parsed.len(), 1);
     }
 }

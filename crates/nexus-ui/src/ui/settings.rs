@@ -8,7 +8,7 @@ use crate::ui::{customize, editors};
 use eframe::egui::{
     self, Align2, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2,
 };
-use nexus_audio::{capture::DeviceInfo, AudioEngine, AudioHandle};
+use nexus_audio::{capture::DeviceInfo, AudioHandle};
 use nexus_core::models::{ConnectionStatus, User};
 use std::time::Instant;
 
@@ -83,6 +83,8 @@ pub struct SettingsState {
     pub cached_inputs: Vec<DeviceInfo>,
     pub cached_outputs: Vec<DeviceInfo>,
     pub devices_loaded: bool,
+    pub devices_gen: u64,
+    pub devices_refresh_requested: bool,
 }
 
 impl Default for SettingsState {
@@ -95,6 +97,8 @@ impl Default for SettingsState {
             cached_inputs: Vec::new(),
             cached_outputs: Vec::new(),
             devices_loaded: false,
+            devices_gen: 0,
+            devices_refresh_requested: false,
         }
     }
 }
@@ -109,10 +113,22 @@ impl SettingsState {
         self.flash = Some((text.into(), Instant::now()));
     }
 
-    pub fn refresh_devices(&mut self) {
-        self.cached_inputs = AudioEngine::input_devices();
-        self.cached_outputs = AudioEngine::output_devices();
-        self.devices_loaded = true;
+    pub fn request_devices(&mut self, audio: &AudioHandle) {
+        self.devices_refresh_requested = true;
+        audio.refresh_devices();
+    }
+
+    pub fn sync_devices(&mut self, audio: &AudioHandle, snap: &nexus_audio::AudioSnapshot) {
+        if snap.devices_loaded && (snap.devices_gen != self.devices_gen || !self.devices_loaded) {
+            let (inputs, outputs, loaded, gen) = audio.devices();
+            self.cached_inputs = inputs;
+            self.cached_outputs = outputs;
+            self.devices_loaded = loaded;
+            self.devices_gen = gen;
+            self.devices_refresh_requested = false;
+        } else if !self.devices_loaded && !snap.devices_loaded && !self.devices_refresh_requested {
+            self.request_devices(audio);
+        }
     }
 }
 
@@ -161,6 +177,10 @@ pub fn window(ctx: &egui::Context, state: &mut SettingsState, args: &mut Args<'_
     if !state.open {
         return false;
     }
+    if state.devices_refresh_requested && state.tab != Tab::Voice {
+        let snap = args.audio.snapshot();
+        state.sync_devices(args.audio, &snap);
+    }
     let mut changed = false;
     let screen = eframe::egui::Rect::from_min_max(
         eframe::egui::pos2(
@@ -170,19 +190,16 @@ pub fn window(ctx: &egui::Context, state: &mut SettingsState, args: &mut Args<'_
         ctx.content_rect().max,
     );
     let theme = args.theme.clone();
+    let popup_was_open = egui::Popup::is_any_open(ctx);
 
     egui::Area::new(egui::Id::unique("nexus-settings"))
         .fixed_pos(screen.min)
         .order(egui::Order::Foreground)
+        .fade_in(false)
         .show(ctx, |ui| {
             let (bg, _) = ui.allocate_exact_size(screen.size(), Sense::click());
             ui.painter()
                 .rect_filled(bg, CornerRadius::ZERO, theme.palette.bg_chat.0);
-
-            // Esc closes, like the real client.
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                state.open = false;
-            }
 
             let left = Rect::from_min_size(bg.min, Vec2::new(NAV_W, bg.height()));
             let right = Rect::from_min_max(Pos2::new(bg.min.x + NAV_W, bg.min.y), bg.max);
@@ -264,27 +281,37 @@ pub fn window(ctx: &egui::Context, state: &mut SettingsState, args: &mut Args<'_
                     ui.add_space(20.0);
                 });
 
-            // ---------- page ----------
-            let mut page_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(Rect::from_min_max(
-                        Pos2::new(right.min.x + 40.0, right.min.y + 16.0),
-                        Pos2::new(right.max.x - 40.0, right.max.y - 8.0),
-                    ))
-                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            // ---------- top-right close strip inside `right` ----------
+            let header_rect = Rect::from_min_max(
+                Pos2::new(
+                    (right.max.x - 112.0).max(right.min.x + 16.0),
+                    right.min.y + 12.0,
+                ),
+                Pos2::new(right.max.x - 16.0, right.min.y + 44.0),
             );
-
-            // Close button + Esc chip in the top-right corner.
-            let close_rect = Rect::from_center_size(
-                Pos2::new(right.max.x - 28.0, right.min.y + 26.0),
+            let close_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(header_rect)
+                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+            );
+            let close_rect = Rect::from_min_size(
+                Pos2::new(header_rect.max.x - 28.0, header_rect.center().y - 14.0),
                 Vec2::splat(28.0),
             );
-            let close = page_ui.interact(
+            let close = close_ui.interact(
                 close_rect,
                 egui::Id::unique("settings-close"),
                 Sense::click(),
             );
-            page_ui.painter().text(
+            if close.hovered() {
+                close_ui
+                    .painter()
+                    .rect_filled(close_rect, theme.radius(6.0), theme.overlay(0.08));
+                close_ui
+                    .ctx()
+                    .set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            close_ui.painter().text(
                 close_rect.center(),
                 Align2::CENTER_CENTER,
                 "✕",
@@ -295,31 +322,62 @@ pub fn window(ctx: &egui::Context, state: &mut SettingsState, args: &mut Args<'_
                     theme.palette.text_muted.0
                 },
             );
-            if close.clicked() || close.hovered() {
-                // nothing
-            }
             if close.clicked() {
                 state.open = false;
             }
+
             let esc_rect = Rect::from_min_size(
-                Pos2::new(right.max.x - 96.0, right.min.y + 16.0),
-                Vec2::new(52.0, 22.0),
+                Pos2::new(close_rect.min.x - 52.0, header_rect.center().y - 11.0),
+                Vec2::new(44.0, 22.0),
             );
-            page_ui.painter().rect_stroke(
+            let esc_resp = close_ui.interact(
+                esc_rect,
+                egui::Id::unique("settings-esc-chip"),
+                Sense::click(),
+            );
+            if esc_resp.hovered() {
+                close_ui.painter().rect_filled(
+                    esc_rect,
+                    CornerRadius::same(4),
+                    theme.overlay(0.08),
+                );
+                close_ui
+                    .ctx()
+                    .set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            close_ui.painter().rect_stroke(
                 esc_rect,
                 CornerRadius::same(4),
                 Stroke::new(1.0, theme.palette.divider.0),
                 egui::StrokeKind::Inside,
             );
-            page_ui.painter().text(
+            close_ui.painter().text(
                 esc_rect.center(),
                 Align2::CENTER_CENTER,
                 "ESC",
                 crate::ui::bold(11.0),
-                theme.palette.text_muted.0,
+                if esc_resp.hovered() {
+                    theme.palette.text.0
+                } else {
+                    theme.palette.text_muted.0
+                },
+            );
+            if esc_resp.clicked() {
+                state.open = false;
+            }
+
+            // ---------- page ----------
+            let page_right = (header_rect.min.x - 8.0).max(right.min.x + 120.0);
+            let mut page_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(Rect::from_min_max(
+                        Pos2::new(right.min.x + 40.0, right.min.y + 16.0),
+                        Pos2::new(page_right, right.max.y - 8.0),
+                    ))
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
             );
 
-            let page_width = (right.width() - 80.0).min(740.0);
+            let page_width = (page_right - (right.min.x + 40.0)).clamp(200.0, 740.0);
             let scroll = egui::ScrollArea::vertical()
                 .id_salt("settings-page-scroll")
                 .auto_shrink([false, false])
@@ -409,6 +467,13 @@ pub fn window(ctx: &egui::Context, state: &mut SettingsState, args: &mut Args<'_
             }
         });
 
+    if state.open
+        && !popup_was_open
+        && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        state.open = false;
+    }
+
     changed
 }
 
@@ -485,7 +550,8 @@ fn account_page(ui: &mut Ui, theme: &Theme, args: &mut Args<'_>, changed: &mut b
     ui.add_space(16.0);
 
     editors::heading(ui, theme, "Сессия");
-    editors::toggle_row(
+    let mut store = args.prefs.remember_token;
+    if editors::toggle_row(
         ui,
         theme,
         "Запомнить меня",
@@ -494,8 +560,14 @@ fn account_page(ui: &mut Ui, theme: &Theme, args: &mut Args<'_>, changed: &mut b
         } else {
             "Токен хранится в prefs.json (права 0600) и подставляется при запуске"
         },
-        &mut args.prefs.remember_token,
-    );
+        &mut store,
+    ) {
+        args.prefs.remember_token = store;
+        if !store {
+            args.prefs.token.clear();
+        }
+        args.prefs.save();
+    }
     editors::toggle_row(
         ui,
         theme,
@@ -663,35 +735,32 @@ fn appearance_page(
     // eight cards ran off the right edge.
     let card_w = 184.0;
     let columns = ((page_width / (card_w + 16.0)).floor() as usize).max(1);
-    let cards: Vec<(usize, String)> = args
-        .themes
-        .themes
-        .iter()
-        .enumerate()
-        .map(|(i, t)| (i, t.name.clone()))
-        .collect();
-    for chunk in cards.chunks(columns) {
+    let total = args.themes.themes.len();
+    for row_start in (0..total).step_by(columns) {
+        let row_end = (row_start + columns).min(total);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 16.0;
-            for (index, name) in chunk {
-                let selected = *index == active;
+            for (offset, card_theme) in args.themes.themes[row_start..row_end].iter().enumerate() {
+                let index = row_start + offset;
+                let selected = index == active;
                 ui.vertical(|ui| {
                     ui.set_width(card_w);
-                    let theme_ref = args.themes.themes[*index].clone();
-                    if editors::theme_preview(ui, &theme_ref, Vec2::new(card_w, 110.0), selected)
+                    if editors::theme_preview(ui, card_theme, Vec2::new(card_w, 110.0), selected)
                         && !selected
                     {
-                        picked = Some((*index, name.clone()));
+                        picked = Some((index, card_theme.name.clone()));
                     }
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(name).font(crate::ui::bold(13.0)).color(
-                            if selected {
-                                theme.text_strong()
-                            } else {
-                                theme.palette.text_muted.0
-                            },
-                        ));
+                        ui.label(
+                            RichText::new(&card_theme.name)
+                                .font(crate::ui::bold(13.0))
+                                .color(if selected {
+                                    theme.text_strong()
+                                } else {
+                                    theme.palette.text_muted.0
+                                }),
+                        );
                         if selected {
                             ui.label(
                                 RichText::new("• выбрана")
@@ -740,23 +809,28 @@ fn appearance_page(
         &mut compact,
     ) {
         args.prefs.ui.compact = compact;
+        *changed = true;
     }
-    editors::float_row(
+    if editors::float_row(
         ui,
         theme,
         "Масштаб интерфейса",
         &mut args.prefs.ui.scale,
         0.8..=1.3,
         "×",
-    );
-    editors::float_row(
+    ) {
+        *changed = true;
+    }
+    if editors::float_row(
         ui,
         theme,
         "Размер текста сообщений",
         &mut args.prefs.ui.message_font_scale,
         0.85..=1.3,
         "×",
-    );
+    ) {
+        *changed = true;
+    }
     let mut h24 = args.prefs.ui.clock_24h;
     if editors::toggle_row(
         ui,
@@ -780,27 +854,17 @@ fn appearance_page(
 }
 
 fn voice_page(ui: &mut Ui, theme: &Theme, state: &mut SettingsState, args: &mut Args<'_>) {
-    if !state.devices_loaded {
-        state.refresh_devices();
-    }
     let snap = args.audio.snapshot();
-    editors::heading(ui, theme, "Устройства");
-    let inputs = state.cached_inputs.clone();
-    let outputs = state.cached_outputs.clone();
-    let current_in = args
-        .prefs
-        .input_device
-        .clone()
-        .or(snap.mic_name)
-        .unwrap_or_else(|| "Системный по умолчанию".into());
-    let current_out = args
-        .prefs
-        .output_device
-        .clone()
-        .or(snap.speaker_name)
-        .unwrap_or_else(|| "Системный по умолчанию".into());
+    state.sync_devices(args.audio, &snap);
+    if state.devices_refresh_requested {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(20));
+    }
 
-    let mut pick_in = current_in.clone();
+    editors::heading(ui, theme, "Устройства");
+    let current_in: Option<&str> = args.prefs.input_device.as_deref();
+    let display_in = current_in.unwrap_or("Системный по умолчанию");
+    let mut pick_in: Option<Option<String>> = None;
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("Микрофон")
@@ -808,19 +872,16 @@ fn voice_page(ui: &mut Ui, theme: &Theme, state: &mut SettingsState, args: &mut 
                 .color(theme.palette.text_muted.0),
         );
         egui::ComboBox::from_id_salt("mic-device")
-            .selected_text(short(&pick_in, 42))
+            .selected_text(short(display_in, 42))
             .width(360.0)
             .show_ui(ui, |ui| {
                 if ui
-                    .selectable_label(
-                        pick_in == "Системный по умолчанию",
-                        "Системный по умолчанию",
-                    )
+                    .selectable_label(current_in.is_none(), "Системный по умолчанию")
                     .clicked()
                 {
-                    pick_in = "Системный по умолчанию".into();
+                    pick_in = Some(None);
                 }
-                for device in &inputs {
+                for device in &state.cached_inputs {
                     let label = format!(
                         "{}{}",
                         device.name,
@@ -831,25 +892,28 @@ fn voice_page(ui: &mut Ui, theme: &Theme, state: &mut SettingsState, args: &mut 
                         }
                     );
                     if ui
-                        .selectable_label(pick_in == device.name, short(&label, 60))
+                        .selectable_label(
+                            current_in == Some(device.name.as_str()),
+                            short(&label, 60),
+                        )
                         .clicked()
                     {
-                        pick_in = device.name.clone();
+                        pick_in = Some(Some(device.name.clone()));
                     }
                 }
             });
     });
-    if pick_in != current_in {
-        let chosen = if pick_in == "Системный по умолчанию" {
-            None
-        } else {
-            Some(pick_in.clone())
-        };
-        args.prefs.input_device = chosen.clone();
-        args.audio.select_input(chosen);
+    if let Some(chosen) = pick_in {
+        if chosen.as_deref() != args.prefs.input_device.as_deref() {
+            args.prefs.input_device = chosen.clone();
+            args.audio.select_input(chosen);
+            args.prefs.save();
+        }
     }
 
-    let mut pick_out = current_out.clone();
+    let current_out: Option<&str> = args.prefs.output_device.as_deref();
+    let display_out = current_out.unwrap_or("Системный по умолчанию");
+    let mut pick_out: Option<Option<String>> = None;
     ui.horizontal(|ui| {
         ui.label(
             RichText::new("Динамики")
@@ -857,19 +921,16 @@ fn voice_page(ui: &mut Ui, theme: &Theme, state: &mut SettingsState, args: &mut 
                 .color(theme.palette.text_muted.0),
         );
         egui::ComboBox::from_id_salt("out-device")
-            .selected_text(short(&pick_out, 42))
+            .selected_text(short(display_out, 42))
             .width(360.0)
             .show_ui(ui, |ui| {
                 if ui
-                    .selectable_label(
-                        pick_out == "Системный по умолчанию",
-                        "Системный по умолчанию",
-                    )
+                    .selectable_label(current_out.is_none(), "Системный по умолчанию")
                     .clicked()
                 {
-                    pick_out = "Системный по умолчанию".into();
+                    pick_out = Some(None);
                 }
-                for device in &outputs {
+                for device in &state.cached_outputs {
                     let label = format!(
                         "{}{}",
                         device.name,
@@ -880,40 +941,40 @@ fn voice_page(ui: &mut Ui, theme: &Theme, state: &mut SettingsState, args: &mut 
                         }
                     );
                     if ui
-                        .selectable_label(pick_out == device.name, short(&label, 60))
+                        .selectable_label(
+                            current_out == Some(device.name.as_str()),
+                            short(&label, 60),
+                        )
                         .clicked()
                     {
-                        pick_out = device.name.clone();
+                        pick_out = Some(Some(device.name.clone()));
                     }
                 }
             });
     });
-    if pick_out != current_out {
-        let chosen = if pick_out == "Системный по умолчанию" {
-            None
-        } else {
-            Some(pick_out.clone())
-        };
-        args.prefs.output_device = chosen.clone();
-        args.audio.select_output(chosen);
+    if let Some(chosen) = pick_out {
+        if chosen.as_deref() != args.prefs.output_device.as_deref() {
+            args.prefs.output_device = chosen.clone();
+            args.audio.select_output(chosen);
+            args.prefs.save();
+        }
     }
 
     ui.add_space(6.0);
     if editors::plain_button(ui, theme, "Обновить список устройств") {
-        state.refresh_devices();
+        state.request_devices(args.audio);
         state.flash("Список устройств обновлён");
     }
 
     ui.add_space(10.0);
-    editors::float_row(
+    if editors::float_row(
         ui,
         theme,
         "Громкость вывода",
         &mut args.prefs.volume,
         0.0..=1.5,
         "",
-    );
-    if (snap.volume - args.prefs.volume).abs() > 0.001 {
+    ) {
         args.audio.set_volume(args.prefs.volume);
     }
 
@@ -1086,5 +1147,255 @@ fn short(s: &str, n: usize) -> String {
         let mut out: String = s.chars().take(n.saturating_sub(1)).collect();
         out.push('…');
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexus_audio::EngineConfig;
+    use std::time::Duration;
+
+    fn run_ui_cleared(
+        ctx: &egui::Context,
+        raw_input: egui::RawInput,
+        f: impl FnMut(&mut egui::Ui),
+    ) -> egui::FullOutput {
+        let mut out = ctx.run_ui(raw_input, f);
+        out.textures_delta.clear();
+        out
+    }
+
+    fn test_args<'a>(
+        theme: Theme,
+        themes: &'a mut ThemeManager,
+        prefs: &'a mut Prefs,
+        audio: &'a AudioHandle,
+        logout: &'a mut bool,
+        theme_changed: &'a mut bool,
+    ) -> Args<'a> {
+        Args {
+            theme,
+            themes,
+            prefs,
+            audio,
+            me: None,
+            connection: &ConnectionStatus::Ready,
+            logout,
+            theme_changed,
+        }
+    }
+
+    #[test]
+    fn voice_tab_async_device_loading_and_default_selection_and_esc_vs_combobox() {
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        let dir = std::env::temp_dir().join(format!("nexus-test-themes-{}", std::process::id()));
+        let mut themes = ThemeManager::new(dir);
+        let theme = themes.active_theme().clone();
+        let mut prefs = Prefs::default();
+        assert!(prefs.input_device.is_none());
+        let audio = AudioHandle::spawn(EngineConfig::default());
+        let mut state = SettingsState::default();
+        state.open_tab(Tab::Voice);
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 760.0));
+
+        // Run frames until background device enumeration completes via devices_gen.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !state.devices_loaded && Instant::now() < deadline {
+            let mut logout = false;
+            let mut theme_changed = false;
+            let mut args = test_args(
+                theme.clone(),
+                &mut themes,
+                &mut prefs,
+                &audio,
+                &mut logout,
+                &mut theme_changed,
+            );
+            let _ = run_ui_cleared(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = window(ui.ctx(), &mut state, &mut args);
+                },
+            );
+            if !state.devices_loaded {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        assert!(
+            state.devices_loaded,
+            "devices should load asynchronously via AudioHandle"
+        );
+        assert!(state.devices_gen >= 1);
+        // Default selection remains None (never overwritten by AudioSnapshot::mic_name).
+        assert!(prefs.input_device.is_none());
+        assert!(prefs.output_device.is_none());
+
+        // Open the language ComboBox (deterministic position at top of Tab::Language)
+        // and verify Esc closes the popup without closing Settings.
+        state.open_tab(Tab::Language);
+        let mut logout = false;
+        let mut theme_changed = false;
+        {
+            let mut args = test_args(
+                theme.clone(),
+                &mut themes,
+                &mut prefs,
+                &audio,
+                &mut logout,
+                &mut theme_changed,
+            );
+            let _ = run_ui_cleared(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = window(ui.ctx(), &mut state, &mut args);
+                },
+            );
+        }
+        // Open ComboBox popup programmatically on the language ComboBox id or click it.
+        // Look up the ComboBox rect in the page area: language ComboBox is right under the title.
+        let combo_id = egui::Id::unique("language");
+        egui::Popup::open_id(&ctx, combo_id);
+        // Render one frame so popup is registered open in egui memory.
+        {
+            let mut args = test_args(
+                theme.clone(),
+                &mut themes,
+                &mut prefs,
+                &audio,
+                &mut logout,
+                &mut theme_changed,
+            );
+            let _ = run_ui_cleared(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = window(ui.ctx(), &mut state, &mut args);
+                },
+            );
+        }
+        assert!(egui::Popup::is_any_open(&ctx));
+
+        // Press Escape while popup is open: Settings must stay open!
+        {
+            let mut args = test_args(
+                theme.clone(),
+                &mut themes,
+                &mut prefs,
+                &audio,
+                &mut logout,
+                &mut theme_changed,
+            );
+            let mut esc = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            esc.events.push(egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = run_ui_cleared(&ctx, esc, |ui| {
+                let _ = window(ui.ctx(), &mut state, &mut args);
+            });
+        }
+        assert!(
+            state.open,
+            "Escape with open ComboBox popup must NOT close Settings"
+        );
+
+        // Close popup if still open, then press Escape again: now Settings closes!
+        egui::Popup::close_all(&ctx);
+        {
+            let mut args = test_args(
+                theme.clone(),
+                &mut themes,
+                &mut prefs,
+                &audio,
+                &mut logout,
+                &mut theme_changed,
+            );
+            let mut esc = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            esc.events.push(egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            let _ = run_ui_cleared(&ctx, esc, |ui| {
+                let _ = window(ui.ctx(), &mut state, &mut args);
+            });
+        }
+        assert!(!state.open, "Escape with no open popup must close Settings");
+    }
+
+    #[test]
+    fn volume_slider_does_not_spam_set_volume_when_unchanged() {
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        let dir = std::env::temp_dir().join(format!("nexus-test-vol-{}", std::process::id()));
+        let mut themes = ThemeManager::new(dir);
+        let theme = themes.active_theme().clone();
+        let mut prefs = Prefs::default();
+        // Deliberately diverge prefs.volume from audio worker's initial 1.0 snapshot.
+        let audio = AudioHandle::spawn(EngineConfig {
+            volume: 1.0,
+            ..Default::default()
+        });
+        prefs.volume = 0.42;
+
+        let mut state = SettingsState::default();
+        state.open_tab(Tab::Voice);
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 760.0));
+
+        // Run several idle frames without touching the slider.
+        for _ in 0..5 {
+            let mut logout = false;
+            let mut theme_changed = false;
+            let mut args = test_args(
+                theme.clone(),
+                &mut themes,
+                &mut prefs,
+                &audio,
+                &mut logout,
+                &mut theme_changed,
+            );
+            let _ = run_ui_cleared(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = window(ui.ctx(), &mut state, &mut args);
+                },
+            );
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        // Audio worker's snapshot volume must still be 1.0 because SetVolume was NOT spammed.
+        assert!(
+            (audio.snapshot().volume - 1.0).abs() < 0.01,
+            "SetVolume must only fire when the slider changes"
+        );
     }
 }

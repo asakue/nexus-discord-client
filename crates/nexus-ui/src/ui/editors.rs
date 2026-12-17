@@ -162,7 +162,6 @@ pub fn float_row(
 ) -> bool {
     let mut changed = false;
     let mut v = *value;
-    let suffix = suffix.to_string();
     row(ui, theme, label, "", Rule::Hairline, |ui, theme| {
         ui.label(
             RichText::new(format!("{v:.1}{suffix}"))
@@ -402,4 +401,46 @@ pub fn theme_preview(ui: &mut Ui, theme: &Theme, size: Vec2, selected: bool) -> 
         .rect_stroke(rect, r6, stroke, egui::StrokeKind::Inside);
 
     response.clicked()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn editors_widgets_render_headless() {
+        let ctx = egui::Context::default();
+        let theme = crate::theme::builtin_themes().into_iter().next().unwrap();
+        let mut flag = true;
+        let mut color = Color::rgb(0x58, 0x65, 0xf2);
+        let mut float_val = 12.5f32;
+        let mut text = String::from("hello");
+
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 500.0))),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw_input, |ui| {
+            heading(ui, &theme, "Test Section");
+            page_title(ui, &theme, "Title", Some("Subtitle"));
+            assert!(!toggle_row(ui, &theme, "Toggle", "Hint", &mut flag));
+            assert!(!color_row(ui, &theme, "Accent", &mut color));
+            assert!(!float_row(
+                ui,
+                &theme,
+                "Radius",
+                &mut float_val,
+                0.0..=24.0,
+                "px"
+            ));
+            note(ui, &theme, "A short note");
+            assert!(!accent_button(ui, &theme, "Save", true));
+            assert!(!plain_button(ui, &theme, "Cancel"));
+            assert!(!danger_button(ui, &theme, "Delete"));
+            input(ui, &theme, &mut text, "placeholder");
+            assert!(!theme_preview(ui, &theme, Vec2::new(184.0, 110.0), true));
+        });
+        output.textures_delta.clear();
+        assert!(!output.shapes.is_empty());
+    }
 }

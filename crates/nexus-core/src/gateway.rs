@@ -4,7 +4,10 @@ use crate::error::{Error, Result};
 use crate::ids::Id;
 use crate::models::{self, ConnectionStatus, Event};
 use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{json, Value};
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -73,6 +76,73 @@ struct Session {
     resume_url: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+struct PresenceState {
+    status: String,
+    activity: Option<String>,
+}
+
+impl PresenceState {
+    fn apply(&mut self, status: &str, activity: &Option<String>) {
+        self.status.clear();
+        self.status.push_str(status);
+        self.activity = activity.clone();
+    }
+
+    fn activities_json(&self) -> Vec<Value> {
+        presence_activities(&self.activity)
+    }
+}
+
+fn presence_activities(activity: &Option<String>) -> Vec<Value> {
+    activity
+        .as_ref()
+        .map(|name| {
+            vec![json!({
+                "name": name,
+                "type": 0,
+                "application_id": Value::Null,
+            })]
+        })
+        .unwrap_or_default()
+}
+
+#[derive(Deserialize)]
+struct GatewayEnvelope<'a> {
+    op: u8,
+    #[serde(default)]
+    s: Option<u64>,
+    #[serde(default)]
+    t: Option<&'a str>,
+    #[serde(borrow, default)]
+    d: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct HelloPayload {
+    #[serde(default = "default_heartbeat_interval")]
+    heartbeat_interval: u64,
+}
+
+fn default_heartbeat_interval() -> u64 {
+    41_250
+}
+
+#[derive(Deserialize)]
+struct IdOnly {
+    #[serde(default)]
+    id: Id,
+}
+
+#[derive(Deserialize)]
+struct MessageDeletePayload {
+    #[serde(default)]
+    id: Id,
+    #[serde(default)]
+    channel_id: Id,
+}
+
+#[derive(Debug)]
 enum Disposition {
     /// Session is gone, identify from scratch.
     Reconnect(String),
@@ -96,6 +166,127 @@ pub fn spawn(cfg: GatewayConfig) -> GatewayHandle {
     }
 }
 
+fn coalesce_push(pending: &mut VecDeque<GatewayCommand>, cmd: GatewayCommand) {
+    match &cmd {
+        GatewayCommand::Shutdown => {
+            pending.clear();
+            pending.push_back(cmd);
+        }
+        GatewayCommand::Reconnect => {
+            if !pending
+                .iter()
+                .any(|existing| matches!(existing, GatewayCommand::Reconnect))
+            {
+                pending.push_back(cmd);
+            }
+        }
+        GatewayCommand::UpdatePresence { .. } => {
+            pending.retain(|existing| !matches!(existing, GatewayCommand::UpdatePresence { .. }));
+            pending.push_back(cmd);
+        }
+        GatewayCommand::UpdateVoiceState { guild_id, .. } => {
+            let gid = *guild_id;
+            pending.retain(|existing| {
+                !matches!(
+                    existing,
+                    GatewayCommand::UpdateVoiceState { guild_id, .. } if *guild_id == gid
+                )
+            });
+            pending.push_back(cmd);
+        }
+    }
+}
+
+fn apply_backoff_outcome(
+    outcome: std::result::Result<Disposition, Error>,
+    attempt: &mut u32,
+    session: &mut Session,
+    events: &mpsc::UnboundedSender<Event>,
+) -> Option<Duration> {
+    match outcome {
+        Ok(Disposition::Fatal(reason)) => {
+            error!(%reason, "gateway fatal");
+            let _ = events.send(Event::Status(ConnectionStatus::Closed(reason)));
+            None
+        }
+        Ok(Disposition::Resume(reason)) => {
+            warn!(%reason, "resuming session");
+            let _ = events.send(Event::Status(ConnectionStatus::Resuming));
+            *attempt = attempt.saturating_add(1);
+            if *attempt >= 3 {
+                session.session_id = None;
+                session.seq = None;
+                session.resume_url = None;
+            }
+            let delay_ms = if *attempt <= 1 {
+                500 + rand::random::<u64>() % 1500
+            } else {
+                let backoff = (250u64 << (*attempt).min(5)).min(30_000);
+                backoff + rand::random::<u64>() % 1000
+            };
+            Some(Duration::from_millis(delay_ms))
+        }
+        Ok(Disposition::Reconnect(reason)) => {
+            warn!(%reason, "reconnecting");
+            session.session_id = None;
+            session.seq = None;
+            session.resume_url = None;
+            *attempt = attempt.saturating_add(1);
+            let _ = events.send(Event::Status(ConnectionStatus::Reconnecting {
+                attempt: *attempt,
+                reason,
+            }));
+            let backoff = (250u64 << (*attempt).min(5)).min(30_000);
+            Some(Duration::from_millis(
+                backoff + rand::random::<u64>() % 1000,
+            ))
+        }
+        Err(e) => {
+            *attempt = attempt.saturating_add(1);
+            if *attempt >= 3 {
+                session.session_id = None;
+                session.seq = None;
+                session.resume_url = None;
+            }
+            let reason = e.to_string();
+            warn!(%reason, "gateway session error");
+            let _ = events.send(Event::Status(ConnectionStatus::Reconnecting {
+                attempt: *attempt,
+                reason,
+            }));
+            let backoff = (250u64 << (*attempt).min(5)).min(30_000);
+            Some(Duration::from_millis(backoff))
+        }
+    }
+}
+
+async fn sleep_or_shutdown(
+    delay: Duration,
+    cmd_rx: &mut mpsc::UnboundedReceiver<GatewayCommand>,
+    pending: &mut VecDeque<GatewayCommand>,
+    presence: &mut PresenceState,
+) -> bool {
+    let sleep = tokio::time::sleep(delay);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            biased;
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    None | Some(GatewayCommand::Shutdown) => return true,
+                    Some(other) => {
+                        if let GatewayCommand::UpdatePresence { status, activity } = &other {
+                            presence.apply(status, activity);
+                        }
+                        coalesce_push(pending, other);
+                    }
+                }
+            }
+            _ = &mut sleep => return false,
+        }
+    }
+}
+
 async fn run(
     cfg: GatewayConfig,
     events: mpsc::UnboundedSender<Event>,
@@ -103,7 +294,10 @@ async fn run(
 ) {
     let mut session = Session::default();
     let mut attempt: u32 = 0;
-    let status = cfg.status.clone();
+    let mut presence = PresenceState {
+        status: cfg.status.clone(),
+        activity: None,
+    };
     // Commands that arrived while no socket was up. They are replayed as soon as
     // the next session is identified, so a mute or a join is never lost to a
     // reconnect.
@@ -126,62 +320,31 @@ async fn run(
                 let _ = events.send(Event::Status(ConnectionStatus::Closed("shutdown".into())));
                 return;
             }
-            pending.push_back(command);
+            if let GatewayCommand::UpdatePresence { status, activity } = &command {
+                presence.apply(status, activity);
+            }
+            coalesce_push(&mut pending, command);
         }
 
-        match run_session(
+        let outcome = run_session(
             &cfg,
             &events,
             &mut cmd_rx,
             &mut pending,
             &mut session,
-            &status,
+            &mut presence,
+            &mut attempt,
         )
-        .await
-        {
-            Ok(Disposition::Fatal(reason)) => {
-                error!(%reason, "gateway fatal");
-                let _ = events.send(Event::Status(ConnectionStatus::Closed(reason)));
-                return;
-            }
-            Ok(Disposition::Resume(reason)) => {
-                warn!(%reason, "resuming session");
-                let _ = events.send(Event::Status(ConnectionStatus::Resuming));
-                attempt = 0;
-                tokio::time::sleep(Duration::from_millis(500 + rand::random::<u64>() % 1500)).await;
-            }
-            Ok(Disposition::Reconnect(reason)) => {
-                warn!(%reason, "reconnecting");
-                session.session_id = None;
-                session.seq = None;
-                session.resume_url = None;
-                attempt += 1;
-                let _ = events.send(Event::Status(ConnectionStatus::Reconnecting {
-                    attempt,
-                    reason,
-                }));
-                let backoff = (250u64 << attempt.min(5)).min(30_000);
-                tokio::time::sleep(Duration::from_millis(
-                    backoff + rand::random::<u64>() % 1000,
-                ))
-                .await;
-            }
-            Err(e) => {
-                attempt += 1;
-                if attempt >= 3 {
-                    session.session_id = None;
-                    session.seq = None;
-                    session.resume_url = None;
-                }
-                let reason = e.to_string();
-                warn!(%reason, "gateway session error");
-                let _ = events.send(Event::Status(ConnectionStatus::Reconnecting {
-                    attempt,
-                    reason,
-                }));
-                let backoff = (250u64 << attempt.min(5)).min(30_000);
-                tokio::time::sleep(Duration::from_millis(backoff)).await;
-            }
+        .await;
+
+        let Some(delay) = apply_backoff_outcome(outcome, &mut attempt, &mut session, &events)
+        else {
+            return;
+        };
+
+        if sleep_or_shutdown(delay, &mut cmd_rx, &mut pending, &mut presence).await {
+            let _ = events.send(Event::Status(ConnectionStatus::Closed("shutdown".into())));
+            return;
         }
     }
 }
@@ -206,7 +369,8 @@ async fn run_session(
     cmd_rx: &mut mpsc::UnboundedReceiver<GatewayCommand>,
     pending: &mut VecDeque<GatewayCommand>,
     session: &mut Session,
-    status: &str,
+    presence: &mut PresenceState,
+    attempt: &mut u32,
 ) -> Result<Disposition> {
     let base = match (&session.resume_url, &cfg.url) {
         (Some(url), _) if session.session_id.is_some() => url.clone(),
@@ -216,39 +380,86 @@ async fn run_session(
     let url = format!("{base}/?v=10&encoding=json");
     debug!(%url, "opening gateway socket");
 
-    let (ws, _resp) = tokio_tungstenite::connect_async(&url)
-        .await
-        .map_err(|e| Error::Ws(e.to_string()))?;
+    let connect_fut = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio_tungstenite::connect_async(&url),
+    );
+    tokio::pin!(connect_fut);
+    let ws = loop {
+        tokio::select! {
+            biased;
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    None | Some(GatewayCommand::Shutdown) => {
+                        return Ok(Disposition::Fatal("shutdown".into()));
+                    }
+                    Some(other) => {
+                        if let GatewayCommand::UpdatePresence { status, activity } = &other {
+                            presence.apply(status, activity);
+                        }
+                        coalesce_push(pending, other);
+                    }
+                }
+            }
+            res = &mut connect_fut => {
+                let (ws, _resp) = res
+                    .map_err(|_| Error::Timeout("gateway connect"))?
+                    .map_err(|e| Error::Ws(e.to_string()))?;
+                break ws;
+            }
+        }
+    };
     let (mut write, mut read) = ws.split();
 
     // --- wait for Hello -------------------------------------------------
     let heartbeat_interval = {
         let mut interval = None;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        let deadline_sleep = tokio::time::sleep_until(deadline);
+        tokio::pin!(deadline_sleep);
         while interval.is_none() {
-            let next = tokio::time::timeout_at(deadline, read.next())
-                .await
-                .map_err(|_| Error::Timeout("gateway hello"))?;
-            let Some(frame) = next else {
-                return Err(Error::GatewayClosed("socket closed before hello".into()));
-            };
-            let frame = frame.map_err(|e| Error::Ws(e.to_string()))?;
-            let Some(text) = frame_text(&frame) else {
-                continue;
-            };
-            let value: Value = serde_json::from_str(&text)?;
-            match value.get("op").and_then(|o| o.as_u64()) {
-                Some(10) => {
-                    interval = Some(
-                        value
-                            .pointer("/d/heartbeat_interval")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(41_250),
-                    );
+            tokio::select! {
+                biased;
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        None | Some(GatewayCommand::Shutdown) => {
+                            let _ = write.send(WsMsg::Close(None)).await;
+                            return Ok(Disposition::Fatal("shutdown".into()));
+                        }
+                        Some(other) => {
+                            if let GatewayCommand::UpdatePresence { status, activity } = &other {
+                                presence.apply(status, activity);
+                            }
+                            coalesce_push(pending, other);
+                        }
+                    }
                 }
-                Some(7) => return Ok(Disposition::Reconnect("server asked to reconnect".into())),
-                Some(9) => return Ok(Disposition::Reconnect("invalid session".into())),
-                _ => {}
+                _ = &mut deadline_sleep => {
+                    return Err(Error::Timeout("gateway hello"));
+                }
+                next = read.next() => {
+                    let Some(frame) = next else {
+                        return Err(Error::GatewayClosed("socket closed before hello".into()));
+                    };
+                    let frame = frame.map_err(|e| Error::Ws(e.to_string()))?;
+                    let Some(text) = frame_str(&frame) else {
+                        continue;
+                    };
+                    let env: GatewayEnvelope<'_> = serde_json::from_str(&text)?;
+                    match env.op {
+                        10 => {
+                            let hello = env
+                                .d
+                                .and_then(|raw| serde_json::from_str::<HelloPayload>(raw.get()).ok())
+                                .map(|h| h.heartbeat_interval)
+                                .unwrap_or(41_250);
+                            interval = Some(hello);
+                        }
+                        7 => return Ok(Disposition::Reconnect("server asked to reconnect".into())),
+                        9 => return Ok(Disposition::Reconnect("invalid session".into())),
+                        _ => {}
+                    }
+                }
             }
         }
         interval.unwrap()
@@ -266,7 +477,9 @@ async fn run_session(
                 "seq": session.seq,
             }
         });
-        write.send(WsMsg::Text(payload.to_string())).await?;
+        if let Err(e) = write.send(WsMsg::Text(payload.to_string())).await {
+            return Ok(Disposition::Resume(format!("resume send failed: {e}")));
+        }
     } else {
         let _ = events.send(Event::Status(ConnectionStatus::Identifying));
         let payload = json!({
@@ -291,15 +504,17 @@ async fn run_session(
                     "client_build_number": 335_520
                 },
                 "presence": {
-                    "status": status,
+                    "status": presence.status,
                     "since": 0,
-                    "activities": [],
+                    "activities": presence.activities_json(),
                     "afk": false
                 },
                 "compress": false,
             }
         });
-        write.send(WsMsg::Text(payload.to_string())).await?;
+        if let Err(e) = write.send(WsMsg::Text(payload.to_string())).await {
+            return Ok(Disposition::Resume(format!("identify send failed: {e}")));
+        }
     }
 
     // --- schedule jittered first heartbeat without blocking select! ---
@@ -322,7 +537,10 @@ async fn run_session(
                     Some(GatewayCommand::Reconnect) => {
                         return Ok(Disposition::Reconnect("manual reconnect".into()));
                     }
-                    Some(GatewayCommand::UpdateVoiceState { guild_id, channel_id, self_mute, self_deaf }) => {
+                    Some(cmd @ GatewayCommand::UpdateVoiceState { .. }) => {
+                        let GatewayCommand::UpdateVoiceState { guild_id, channel_id, self_mute, self_deaf } = &cmd else {
+                            unreachable!();
+                        };
                         let payload = json!({
                             "op": 4,
                             "d": {
@@ -333,36 +551,42 @@ async fn run_session(
                                 "self_video": false,
                             }
                         });
-                        write.send(WsMsg::Text(payload.to_string())).await?;
+                        if let Err(e) = write.send(WsMsg::Text(payload.to_string())).await {
+                            pending.push_front(cmd);
+                            return Ok(Disposition::Resume(format!("voice state send failed: {e}")));
+                        }
                     }
-                    Some(GatewayCommand::UpdatePresence { status, activity }) => {
-                        let activities: Vec<Value> = activity
-                            .map(|name| vec![json!({
-                                "name": name,
-                                "type": 0,
-                                "application_id": Value::Null,
-                            })])
-                            .unwrap_or_default();
+                    Some(cmd @ GatewayCommand::UpdatePresence { .. }) => {
+                        let GatewayCommand::UpdatePresence { status, activity } = &cmd else {
+                            unreachable!();
+                        };
+                        presence.apply(status, activity);
+                        let activities = presence.activities_json();
                         let payload = json!({
                             "op": 3,
                             "d": {
-                                "status": status,
+                                "status": presence.status,
                                 "since": 0,
                                 "activities": activities,
                                 "afk": false
                             }
                         });
-                        write.send(WsMsg::Text(payload.to_string())).await?;
+                        if let Err(e) = write.send(WsMsg::Text(payload.to_string())).await {
+                            pending.push_front(cmd);
+                            return Ok(Disposition::Resume(format!("presence send failed: {e}")));
+                        }
                     }
                 }
             }
 
             _ = ticker.tick() => {
                 if awaiting_ack {
-                    return Ok(Disposition::Reconnect("heartbeat was not acknowledged".into()));
+                    return Ok(Disposition::Resume("heartbeat was not acknowledged".into()));
                 }
                 let payload = json!({ "op": 1, "d": session.seq });
-                write.send(WsMsg::Text(payload.to_string())).await?;
+                if let Err(e) = write.send(WsMsg::Text(payload.to_string())).await {
+                    return Ok(Disposition::Resume(format!("heartbeat send failed: {e}")));
+                }
                 awaiting_ack = true;
             }
 
@@ -374,7 +598,7 @@ async fn run_session(
                     Ok(f) => f,
                     Err(e) => return Ok(Disposition::Resume(e.to_string())),
                 };
-                let Some(text) = frame_text(&frame) else {
+                let Some(text) = frame_str(&frame) else {
                     if let WsMsg::Close(close) = frame {
                         let code = close.as_ref().map(|c| u16::from(c.code));
                         let reason = close
@@ -385,47 +609,67 @@ async fn run_session(
                     }
                     continue;
                 };
-                let value: Value = match serde_json::from_str(&text) {
+                let env: GatewayEnvelope<'_> = match serde_json::from_str(&text) {
                     Ok(v) => v,
                     Err(e) => {
                         warn!(%e, "malformed gateway payload");
                         continue;
                     }
                 };
-                if let Some(seq) = value.get("s").and_then(|s| s.as_u64()) {
+                if let Some(seq) = env.s {
                     session.seq = Some(seq);
                 }
-                let op = value.get("op").and_then(|o| o.as_u64()).unwrap_or(255);
-                match op {
+                match env.op {
                     0 => {
-                        let name = value.get("t").and_then(|t| t.as_str()).unwrap_or("").to_string();
-                        let data = value.get("d").cloned().unwrap_or(Value::Null);
+                        let name = env.t.unwrap_or("");
                         if name == "READY" {
-                            if let Ok(ready) = serde_json::from_value::<models::ReadyData>(data.clone()) {
-                                session.session_id = Some(ready.session_id.clone());
-                                session.resume_url = ready.resume_gateway_url.clone();
-                                let _ = events.send(Event::Status(ConnectionStatus::Ready));
-                                let _ = events.send(Event::Ready(ready));
-                                continue;
+                            if let Some(raw_d) = env.d {
+                                match serde_json::from_str::<models::ReadyData>(raw_d.get()) {
+                                    Ok(ready) => {
+                                        session.session_id = Some(ready.session_id.clone());
+                                        session.resume_url = ready.resume_gateway_url.clone();
+                                        *attempt = 0;
+                                        let _ = events.send(Event::Status(ConnectionStatus::Ready));
+                                        let _ = events.send(Event::Ready(ready));
+                                        continue;
+                                    }
+                                    Err(e) => {
+                                        warn!(event = name, %e, "failed to parse READY payload");
+                                        continue;
+                                    }
+                                }
                             }
                         }
                         if name == "RESUMED" {
+                            *attempt = 0;
                             let _ = events.send(Event::Status(ConnectionStatus::Ready));
-                            let _ = events.send(Event::Raw { name, data });
+                            let data = env
+                                .d
+                                .and_then(|raw| serde_json::from_str::<Value>(raw.get()).ok())
+                                .unwrap_or(Value::Null);
+                            let _ = events.send(Event::Raw {
+                                name: name.to_string(),
+                                data,
+                            });
                             continue;
                         }
-                        if let Some(ev) = translate(&name, &data) {
+                        if let Some(ev) = translate(name, env.d) {
                             let _ = events.send(ev);
                         }
                     }
                     1 => {
                         // Server-requested heartbeat.
                         let payload = json!({ "op": 1, "d": session.seq });
-                        write.send(WsMsg::Text(payload.to_string())).await?;
+                        if let Err(e) = write.send(WsMsg::Text(payload.to_string())).await {
+                            return Ok(Disposition::Resume(format!("heartbeat reply failed: {e}")));
+                        }
                     }
                     7 => return Ok(Disposition::Reconnect("server requested reconnect".into())),
                     9 => {
-                        let resumable = value.get("d").and_then(|d| d.as_bool()).unwrap_or(false);
+                        let resumable = env
+                            .d
+                            .and_then(|raw| serde_json::from_str::<bool>(raw.get()).ok())
+                            .unwrap_or(false);
                         return Ok(if resumable {
                             Disposition::Resume("invalid session, resumable".into())
                         } else {
@@ -434,7 +678,7 @@ async fn run_session(
                         });
                     }
                     11 => awaiting_ack = false,
-                    _ => debug!(op, "unhandled gateway op"),
+                    op => debug!(op, "unhandled gateway op"),
                 }
             }
         }
@@ -454,21 +698,20 @@ fn classify_close_code(code: Option<u16>, reason: &str) -> Disposition {
     }
 }
 
-fn frame_text(frame: &WsMsg) -> Option<String> {
+fn frame_str(frame: &WsMsg) -> Option<Cow<'_, str>> {
     match frame {
-        WsMsg::Text(t) => Some(t.as_str().to_string()),
-        WsMsg::Binary(b) => Some(String::from_utf8_lossy(b).to_string()),
+        WsMsg::Text(t) => Some(Cow::Borrowed(t.as_str())),
+        WsMsg::Binary(b) => Some(String::from_utf8_lossy(b)),
         _ => None,
     }
 }
 
-fn translate(name: &str, data: &Value) -> Option<Event> {
-    let parse = |v: Value| serde_json::from_value::<Value>(v).ok();
-    let _ = parse;
+fn translate(name: &str, raw_d: Option<&RawValue>) -> Option<Event> {
+    let raw = raw_d.map(RawValue::get).unwrap_or("null");
 
     macro_rules! de {
         ($ty:ty) => {
-            match serde_json::from_value::<$ty>(data.clone()) {
+            match serde_json::from_str::<$ty>(raw) {
                 Ok(v) => v,
                 Err(e) => {
                     warn!(event = name, %e, "failed to parse gateway payload");
@@ -480,42 +723,18 @@ fn translate(name: &str, data: &Value) -> Option<Event> {
 
     Some(match name {
         "GUILD_CREATE" => Event::GuildCreate(de!(models::Guild)),
-        "GUILD_DELETE" => {
-            let id = data
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("0")
-                .parse::<Id>()
-                .ok()?;
-            Event::GuildDelete(id)
-        }
+        "GUILD_DELETE" => Event::GuildDelete(de!(IdOnly).id),
         "CHANNEL_CREATE" => Event::ChannelCreate(de!(models::Channel)),
         "CHANNEL_UPDATE" => Event::ChannelUpdate(de!(models::Channel)),
-        "CHANNEL_DELETE" => {
-            let id = data
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("0")
-                .parse::<Id>()
-                .ok()?;
-            Event::ChannelDelete(id)
-        }
+        "CHANNEL_DELETE" => Event::ChannelDelete(de!(IdOnly).id),
         "MESSAGE_CREATE" => Event::MessageCreate(de!(models::Message)),
         "MESSAGE_UPDATE" => Event::MessageUpdate(de!(models::PartialMessage)),
         "MESSAGE_DELETE" => {
-            let id = data
-                .get("id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("0")
-                .parse::<Id>()
-                .ok()?;
-            let channel_id = data
-                .get("channel_id")
-                .and_then(|v| v.as_str())
-                .unwrap_or("0")
-                .parse::<Id>()
-                .ok()?;
-            Event::MessageDelete { id, channel_id }
+            let p = de!(MessageDeletePayload);
+            Event::MessageDelete {
+                id: p.id,
+                channel_id: p.channel_id,
+            }
         }
         "MESSAGE_REACTION_ADD" => Event::MessageReactionAdd(de!(models::ReactionEvent)),
         "MESSAGE_REACTION_REMOVE" => Event::MessageReactionRemove(de!(models::ReactionEvent)),
@@ -525,7 +744,7 @@ fn translate(name: &str, data: &Value) -> Option<Event> {
         "VOICE_SERVER_UPDATE" => Event::VoiceServerUpdate(de!(models::VoiceServerUpdate)),
         _ => Event::Raw {
             name: name.to_string(),
-            data: data.clone(),
+            data: serde_json::from_str::<Value>(raw).unwrap_or(Value::Null),
         },
     })
 }
@@ -633,32 +852,319 @@ mod tests {
     }
 
     #[test]
-    fn translates_partial_message_update_and_presence() {
-        let partial = json!({
-            "id": "10",
-            "channel_id": "20",
-            "embeds": [{"title": "link preview"}]
-        });
-        match translate("MESSAGE_UPDATE", &partial) {
+    fn translates_raw_value_envelopes_without_value_tree() {
+        let envelope_json = r#"{"op":0,"s":17,"t":"MESSAGE_UPDATE","d":{"id":"10","channel_id":"20","embeds":[{"title":"link preview"}]}}"#;
+        let env: GatewayEnvelope<'_> = serde_json::from_str(envelope_json).unwrap();
+        assert_eq!(env.op, 0);
+        assert_eq!(env.s, Some(17));
+        assert_eq!(env.t, Some("MESSAGE_UPDATE"));
+        match translate("MESSAGE_UPDATE", env.d) {
             Some(Event::MessageUpdate(u)) => {
                 assert_eq!(u.id, Id(10));
+                assert_eq!(u.channel_id, Id(20));
                 assert!(u.content.is_none());
                 assert_eq!(u.embeds.unwrap().len(), 1);
             }
             other => panic!("unexpected: {other:?}"),
         }
 
-        let presence = json!({
-            "user": {"id": "42"},
-            "guild_id": "99",
-            "status": "dnd"
-        });
-        match translate("PRESENCE_UPDATE", &presence) {
+        let presence_raw =
+            RawValue::from_string(r#"{"user":{"id":"42"},"guild_id":"99","status":"dnd"}"#.into())
+                .unwrap();
+        match translate("PRESENCE_UPDATE", Some(&presence_raw)) {
             Some(Event::PresenceUpdate(p)) => {
                 assert_eq!(p.user.id, Id(42));
                 assert_eq!(p.status, "dnd");
             }
             other => panic!("unexpected: {other:?}"),
         }
+
+        let guild_del = RawValue::from_string(r#"{"id":"555"}"#.into()).unwrap();
+        assert!(matches!(
+            translate("GUILD_DELETE", Some(&guild_del)),
+            Some(Event::GuildDelete(Id(555)))
+        ));
+
+        let msg_del = RawValue::from_string(r#"{"id":"11","channel_id":"22"}"#.into()).unwrap();
+        assert!(matches!(
+            translate("MESSAGE_DELETE", Some(&msg_del)),
+            Some(Event::MessageDelete {
+                id: Id(11),
+                channel_id: Id(22)
+            })
+        ));
+
+        let custom = RawValue::from_string(r#"{"foo":"bar"}"#.into()).unwrap();
+        match translate("UNKNOWN_EVENT", Some(&custom)) {
+            Some(Event::Raw { name, data }) => {
+                assert_eq!(name, "UNKNOWN_EVENT");
+                assert_eq!(data["foo"], "bar");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn coalesces_queued_commands_cleanly() {
+        let mut pending = VecDeque::new();
+        coalesce_push(
+            &mut pending,
+            GatewayCommand::UpdatePresence {
+                status: "idle".into(),
+                activity: None,
+            },
+        );
+        coalesce_push(
+            &mut pending,
+            GatewayCommand::UpdateVoiceState {
+                guild_id: Id(1),
+                channel_id: Some(Id(10)),
+                self_mute: false,
+                self_deaf: false,
+            },
+        );
+        coalesce_push(
+            &mut pending,
+            GatewayCommand::UpdateVoiceState {
+                guild_id: Id(2),
+                channel_id: Some(Id(20)),
+                self_mute: false,
+                self_deaf: false,
+            },
+        );
+        coalesce_push(
+            &mut pending,
+            GatewayCommand::UpdatePresence {
+                status: "dnd".into(),
+                activity: Some("Rust".into()),
+            },
+        );
+        coalesce_push(
+            &mut pending,
+            GatewayCommand::UpdateVoiceState {
+                guild_id: Id(1),
+                channel_id: Some(Id(10)),
+                self_mute: true,
+                self_deaf: false,
+            },
+        );
+        coalesce_push(&mut pending, GatewayCommand::Reconnect);
+        coalesce_push(&mut pending, GatewayCommand::Reconnect);
+
+        assert_eq!(pending.len(), 4);
+        assert!(matches!(
+            &pending[0],
+            GatewayCommand::UpdateVoiceState {
+                guild_id: Id(2),
+                ..
+            }
+        ));
+        assert!(matches!(
+            &pending[1],
+            GatewayCommand::UpdatePresence { status, activity: Some(act) }
+                if status == "dnd" && act == "Rust"
+        ));
+        assert!(matches!(
+            &pending[2],
+            GatewayCommand::UpdateVoiceState {
+                guild_id: Id(1),
+                self_mute: true,
+                ..
+            }
+        ));
+        assert!(matches!(&pending[3], GatewayCommand::Reconnect));
+    }
+
+    #[test]
+    fn resume_disposition_retains_attempt_and_prevents_storm() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut attempt = 0;
+        let mut session = Session {
+            session_id: Some("sess-1".into()),
+            seq: Some(42),
+            resume_url: Some("wss://resume.example".into()),
+        };
+
+        // First resume preserves session_id/seq and increments attempt to 1.
+        let d1 = apply_backoff_outcome(
+            Ok(Disposition::Resume("heartbeat missed".into())),
+            &mut attempt,
+            &mut session,
+            &tx,
+        )
+        .unwrap();
+        assert_eq!(attempt, 1);
+        assert_eq!(session.session_id.as_deref(), Some("sess-1"));
+        assert_eq!(session.seq, Some(42));
+        assert!(d1 >= Duration::from_millis(500));
+
+        // Second consecutive resume without Ready/Resumed increments attempt to 2.
+        let _d2 = apply_backoff_outcome(
+            Ok(Disposition::Resume("closed immediately".into())),
+            &mut attempt,
+            &mut session,
+            &tx,
+        )
+        .unwrap();
+        assert_eq!(attempt, 2);
+        assert_eq!(session.session_id.as_deref(), Some("sess-1"));
+
+        // Third consecutive resume without Ready/Resumed clears stale session and grows backoff.
+        let d3 = apply_backoff_outcome(
+            Ok(Disposition::Resume("closed immediately".into())),
+            &mut attempt,
+            &mut session,
+            &tx,
+        )
+        .unwrap();
+        assert_eq!(attempt, 3);
+        assert!(session.session_id.is_none());
+        assert!(session.seq.is_none());
+        assert!(d3 >= Duration::from_millis(250 << 3));
+    }
+
+    #[tokio::test]
+    async fn shutdown_during_backoff_exits_immediately() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut pending = VecDeque::new();
+        let mut presence = PresenceState {
+            status: "online".into(),
+            activity: None,
+        };
+
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = tx.send(GatewayCommand::Shutdown);
+        });
+
+        let started = tokio::time::Instant::now();
+        let shutdown = sleep_or_shutdown(
+            Duration::from_secs(10),
+            &mut rx,
+            &mut pending,
+            &mut presence,
+        )
+        .await;
+        assert!(shutdown);
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[tokio::test]
+    async fn presence_persists_across_reconnect_and_heartbeat_miss_resumes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // Connection 1: Hello -> Identify -> Ready -> UpdatePresence -> wait for heartbeat miss -> drop
+            let (stream1, _) = listener.accept().await.unwrap();
+            let mut ws1 = tokio_tungstenite::accept_async(stream1).await.unwrap();
+            ws1.send(WsMsg::Text(
+                json!({"op": 10, "d": {"heartbeat_interval": 80}}).to_string(),
+            ))
+            .await
+            .unwrap();
+
+            let identify_raw = ws1.next().await.unwrap().unwrap();
+            let identify: Value = serde_json::from_str(identify_raw.to_text().unwrap()).unwrap();
+            assert_eq!(identify["op"], 2);
+            assert_eq!(identify["d"]["presence"]["status"], "online");
+
+            ws1.send(WsMsg::Text(
+                json!({
+                    "op": 0,
+                    "s": 42,
+                    "t": "READY",
+                    "d": {
+                        "session_id": "sess-xyz",
+                        "user": {"id": "1", "username": "tester"},
+                        "guilds": []
+                    }
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+
+            // Expect UpdatePresence (op 3)
+            let mut got_presence = false;
+            while let Some(Ok(msg)) = ws1.next().await {
+                if let WsMsg::Text(t) = msg {
+                    let v: Value = serde_json::from_str(&t).unwrap();
+                    if v["op"] == 3 {
+                        assert_eq!(v["d"]["status"], "dnd");
+                        assert_eq!(v["d"]["activities"][0]["name"], "Coding");
+                        got_presence = true;
+                        break;
+                    }
+                }
+            }
+            assert!(got_presence, "expected op 3 presence update");
+            // Intentionally ignore op 1 heartbeats so client hits awaiting_ack miss and returns Disposition::Resume.
+            // Keep ws1 alive until client closes/moves on.
+            let _ws1_hold = ws1;
+
+            // Connection 2: should send op 6 Resume (preserving session_id/seq after heartbeat miss),
+            // then we send op 7 Reconnect so connection 3 sends Identify with persisted presence!
+            let (stream2, _) = listener.accept().await.unwrap();
+            let mut ws2 = tokio_tungstenite::accept_async(stream2).await.unwrap();
+            ws2.send(WsMsg::Text(
+                json!({"op": 10, "d": {"heartbeat_interval": 5000}}).to_string(),
+            ))
+            .await
+            .unwrap();
+            let resume_raw = ws2.next().await.unwrap().unwrap();
+            let resume: Value = serde_json::from_str(resume_raw.to_text().unwrap()).unwrap();
+            assert_eq!(resume["op"], 6, "heartbeat miss must trigger Resume");
+            assert_eq!(resume["d"]["session_id"], "sess-xyz");
+            assert_eq!(resume["d"]["seq"], 42);
+
+            // Force full reconnect to verify Identify carries updated presence.
+            ws2.send(WsMsg::Text(json!({"op": 7, "d": null}).to_string()))
+                .await
+                .unwrap();
+
+            // Connection 3: Identify must carry "dnd" + "Coding" instead of reverting to "online"!
+            let (stream3, _) = listener.accept().await.unwrap();
+            let mut ws3 = tokio_tungstenite::accept_async(stream3).await.unwrap();
+            ws3.send(WsMsg::Text(
+                json!({"op": 10, "d": {"heartbeat_interval": 5000}}).to_string(),
+            ))
+            .await
+            .unwrap();
+            let reidentify_raw = ws3.next().await.unwrap().unwrap();
+            let reidentify: Value =
+                serde_json::from_str(reidentify_raw.to_text().unwrap()).unwrap();
+            assert_eq!(reidentify["op"], 2);
+            assert_eq!(reidentify["d"]["presence"]["status"], "dnd");
+            assert_eq!(
+                reidentify["d"]["presence"]["activities"][0]["name"],
+                "Coding"
+            );
+        });
+
+        let mut cfg = GatewayConfig::new("test-token");
+        cfg.url = Some(format!("ws://{addr}"));
+        let mut handle = spawn(cfg);
+
+        // Wait for Ready, then send UpdatePresence
+        while let Some(ev) = handle.events.recv().await {
+            if matches!(ev, Event::Ready(_)) {
+                handle
+                    .commands
+                    .send(GatewayCommand::UpdatePresence {
+                        status: "dnd".into(),
+                        activity: Some("Coding".into()),
+                    })
+                    .unwrap();
+                break;
+            }
+        }
+
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("mock gateway server timed out")
+            .unwrap();
+
+        handle.shutdown().await;
     }
 }

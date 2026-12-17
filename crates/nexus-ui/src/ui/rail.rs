@@ -9,6 +9,8 @@ use eframe::egui::{
 use nexus_core::models::Guild;
 use nexus_core::Id;
 use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::io::Write as _;
 
 #[derive(Default)]
 pub struct RailAction {
@@ -18,7 +20,7 @@ pub struct RailAction {
     pub explore: bool,
 }
 
-struct Tile {
+struct Tile<'a> {
     fill: Color32,
     hover_fill: Option<Color32>,
     selected: bool,
@@ -29,24 +31,22 @@ struct Tile {
     icon_hover_color: Option<Color32>,
     mentions: u32,
     /// Server icon from the CDN, when the guild has one.
-    url: Option<String>,
+    url: Option<&'a str>,
     /// Name used for the initials fallback.
-    name: String,
+    name: &'a str,
     glow: bool,
 }
 
 /// One rail tile drawn by hand so the pill and the morph can be animated.
-fn tile(ui: &mut Ui, theme: &Theme, key: &str, tile: Tile) -> Response {
+fn tile(ui: &mut Ui, theme: &Theme, id_salt: (u8, u64), tile: Tile<'_>) -> Response {
     let m = &theme.metrics;
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(m.rail_width, m.rail_icon), Sense::click());
-    let hover_t = ui.ctx().animate_bool(
-        ui.scope_id().with(format!("{key}-hover")),
-        response.hovered(),
-    );
-    let sel_t = ui
+    let base_id = ui.scope_id().with(id_salt);
+    let hover_t = ui
         .ctx()
-        .animate_bool(ui.scope_id().with(format!("{key}-sel")), tile.selected);
+        .animate_bool(base_id.with("hover"), response.hovered());
+    let sel_t = ui.ctx().animate_bool(base_id.with("sel"), tile.selected);
     // Indicator: full height when selected, short on hover, a dot when unread.
     let pill_h = if tile.selected {
         m.rail_icon * 0.83
@@ -92,7 +92,7 @@ fn tile(ui: &mut Ui, theme: &Theme, key: &str, tile: Tile) -> Response {
         );
     }
     if tile.url.is_some() || (tile.glyph.is_none() && tile.icon.is_none()) {
-        crate::ui::guild_face(ui, icon_rect, &tile.name, bg, tile.url.as_deref(), radius);
+        crate::ui::guild_face(ui, icon_rect, tile.name, bg, tile.url, radius);
     } else {
         ui.painter()
             .rect_filled(icon_rect, theme.radius(radius), bg);
@@ -118,10 +118,14 @@ fn tile(ui: &mut Ui, theme: &Theme, key: &str, tile: Tile) -> Response {
     }
 
     if tile.mentions > 0 {
-        let label = if tile.mentions > 99 {
-            "99+".to_string()
+        let mut stack_buf = [0u8; 16];
+        let label: &str = if tile.mentions > 99 {
+            "99+"
         } else {
-            tile.mentions.to_string()
+            let mut cursor = std::io::Cursor::new(&mut stack_buf[..]);
+            let _ = write!(cursor, "{}", tile.mentions);
+            let len = cursor.position() as usize;
+            std::str::from_utf8(&stack_buf[..len]).unwrap_or("?")
         };
         let badge_center = Pos2::new(icon_rect.max.x - 2.0, icon_rect.max.y - 2.0);
         let w = 15.0 + label.len() as f32 * 3.4;
@@ -137,6 +141,18 @@ fn tile(ui: &mut Ui, theme: &Theme, key: &str, tile: Tile) -> Response {
     }
 
     response
+}
+
+fn format_guild_icon_url<'a>(guild: &Guild, buf: &'a mut String) -> Option<&'a str> {
+    let hash = guild.icon.as_deref()?;
+    let ext = if hash.starts_with("a_") { "gif" } else { "png" };
+    buf.clear();
+    let _ = write!(
+        buf,
+        "https://cdn.discordapp.com/icons/{}/{}.{ext}?size=128",
+        guild.id, hash
+    );
+    Some(buf.as_str())
 }
 
 /// Draw the whole rail.
@@ -161,7 +177,7 @@ pub fn rail(
         let home = tile(
             ui,
             theme,
-            "home",
+            (0u8, 0u64),
             Tile {
                 fill: theme.palette.accent.0,
                 hover_fill: Some(theme.palette.accent_hover.0),
@@ -173,14 +189,16 @@ pub fn rail(
                 icon_hover_color: None,
                 mentions: 0,
                 url: None,
-                name: String::new(),
+                name: "",
                 glow: rail_glow,
             },
         );
         if home.clicked() {
             action.select = Some(None);
         }
-        home.on_hover_text("Личные сообщения");
+        if home.hovered() {
+            home.on_hover_text("Личные сообщения");
+        }
 
         ui.add_space(4.0);
         let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(m.rail_width, 4.0), Sense::hover());
@@ -197,12 +215,14 @@ pub fn rail(
             .id_salt("nexus-rail-scroll")
             .show(ui, |ui| {
                 ui.vertical_centered(|ui| {
+                    let mut url_buf = String::new();
                     for guild in guilds {
                         let color = crate::ui::name_color(&guild.name);
+                        let icon_url = format_guild_icon_url(guild, &mut url_buf);
                         let response = tile(
                             ui,
                             theme,
-                            &guild.id.0.to_string(),
+                            (1u8, guild.id.0),
                             Tile {
                                 fill: color,
                                 hover_fill: None,
@@ -213,22 +233,24 @@ pub fn rail(
                                 icon_color: Color32::WHITE,
                                 icon_hover_color: None,
                                 mentions: mentions.get(&guild.id).copied().unwrap_or(0),
-                                url: guild.icon_url(128),
-                                name: guild.name.clone(),
+                                url: icon_url,
+                                name: &guild.name,
                                 glow: rail_glow,
                             },
                         );
                         if response.clicked() {
                             action.select = Some(Some(guild.id));
                         }
-                        response.on_hover_text(&guild.name);
+                        if response.hovered() {
+                            response.on_hover_text(&guild.name);
+                        }
                         ui.add_space(m.rail_gap);
                     }
 
                     let add = tile(
                         ui,
                         theme,
-                        "add",
+                        (0u8, 1u64),
                         Tile {
                             fill: theme.palette.bg_sidebar.0,
                             hover_fill: Some(theme.palette.success.0),
@@ -240,20 +262,22 @@ pub fn rail(
                             icon_hover_color: Some(Color32::WHITE),
                             mentions: 0,
                             url: None,
-                            name: String::new(),
+                            name: "",
                             glow: false,
                         },
                     );
                     if add.clicked() {
                         action.add_server = true;
                     }
-                    add.on_hover_text("Добавить сервер");
+                    if add.hovered() {
+                        add.on_hover_text("Добавить сервер");
+                    }
                     ui.add_space(m.rail_gap);
 
                     let explore = tile(
                         ui,
                         theme,
-                        "explore",
+                        (0u8, 2u64),
                         Tile {
                             fill: theme.palette.bg_sidebar.0,
                             hover_fill: Some(theme.palette.success.0),
@@ -265,18 +289,60 @@ pub fn rail(
                             icon_hover_color: Some(Color32::WHITE),
                             mentions: 0,
                             url: None,
-                            name: String::new(),
+                            name: "",
                             glow: false,
                         },
                     );
                     if explore.clicked() {
                         action.explore = true;
                     }
-                    explore.on_hover_text("Обзор серверов");
+                    if explore.hovered() {
+                        explore.on_hover_text("Обзор серверов");
+                    }
                     ui.add_space(8.0);
                 });
             });
     });
 
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rail_renders_guilds_and_badges_headless() {
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        let theme = crate::theme::builtin_themes().into_iter().next().unwrap();
+        let guilds = vec![
+            Guild {
+                id: Id(101),
+                name: "Rustaceans".into(),
+                ..Default::default()
+            },
+            Guild {
+                id: Id(202),
+                name: "Nexus Dev".into(),
+                ..Default::default()
+            },
+        ];
+        let mut unread = HashMap::new();
+        unread.insert(Id(101), 1);
+        let mut mentions = HashMap::new();
+        mentions.insert(Id(202), 120);
+
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(80.0, 480.0))),
+            ..Default::default()
+        };
+        let mut action = RailAction::default();
+        let mut output = ctx.run_ui(raw_input, |ui| {
+            action = rail(ui, &theme, &guilds, Some(Id(202)), &unread, &mentions, true);
+        });
+        output.textures_delta.clear();
+        assert!(action.select.is_none());
+        assert!(!output.shapes.is_empty());
+    }
 }

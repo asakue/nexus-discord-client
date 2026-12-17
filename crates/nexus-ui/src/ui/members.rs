@@ -4,6 +4,8 @@ use crate::theme::Theme;
 use crate::ui::{self, Icon};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Ui, Vec2};
 
+const ROW_HEIGHT: f32 = 42.0;
+
 #[derive(Clone)]
 pub struct Member {
     pub name: String,
@@ -17,12 +19,12 @@ pub struct Member {
 fn draw_member_row(ui: &mut Ui, theme: &Theme, member: &Member) {
     let m = &theme.metrics;
     let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(ui.available_width(), 42.0), Sense::click());
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_HEIGHT), Sense::click());
     let row = Rect::from_min_max(
         Pos2::new(rect.min.x + 8.0, rect.min.y + 1.0),
         Pos2::new(rect.max.x - 8.0, rect.max.y - 1.0),
     );
-    let hovered = ui.rect_contains_pointer(row);
+    let hovered = response.hovered();
     if hovered {
         ui.painter()
             .rect_filled(row, theme.radius(4.0), theme.overlay(0.04));
@@ -64,21 +66,19 @@ fn draw_member_row(ui: &mut Ui, theme: &Theme, member: &Member) {
     let max_name_w = (row.max.x - text_x - if label.is_some() { 38.0 } else { 6.0 }).max(20.0);
     let galley = ui
         .painter()
-        .layout_no_wrap(member.name.clone(), font.clone(), name_color);
+        .layout_no_wrap(member.name.clone(), font, name_color);
+    let galley_size = galley.size();
+    let name_pos = Pos2::new(text_x, row.center().y - galley_size.y * 0.5);
     let name_clip = Rect::from_min_max(
         Pos2::new(text_x, row.min.y),
         Pos2::new((text_x + max_name_w).min(row.max.x), row.max.y),
     );
-    ui.painter().with_clip_rect(name_clip).text(
-        Pos2::new(text_x, row.center().y),
-        Align2::LEFT_CENTER,
-        &member.name,
-        font,
-        name_color,
-    );
+    ui.painter()
+        .with_clip_rect(name_clip)
+        .galley(name_pos, galley, name_color);
 
     if let Some(label) = label {
-        let chip_x = (text_x + galley.size().x.min(max_name_w) + 6.0).min(row.max.x - 34.0);
+        let chip_x = (text_x + galley_size.x.min(max_name_w) + 6.0).min(row.max.x - 34.0);
         if chip_x + 30.0 <= row.max.x {
             let chip = Rect::from_center_size(
                 Pos2::new(chip_x + 15.0, row.center().y),
@@ -106,22 +106,71 @@ fn draw_member_row(ui: &mut Ui, theme: &Theme, member: &Member) {
             );
         }
     }
-    response.on_hover_text(format!("{}\n{}", member.name, member.status.label()));
+    if hovered {
+        response.on_hover_ui(|ui| {
+            ui.label(&member.name);
+            ui.label(member.status.label());
+        });
+    }
 }
 
-/// Draw the member column.
-pub fn members(ui: &mut Ui, theme: &Theme, list: &[Member], group_by_status: bool) {
+fn draw_culled_section<'a, I>(
+    ui: &mut Ui,
+    theme: &Theme,
+    viewport: Rect,
+    content_top: f32,
+    count: usize,
+    iter: I,
+    drawn: &mut usize,
+) where
+    I: Iterator<Item = &'a Member>,
+{
+    if count == 0 {
+        return;
+    }
+    let section_top = ui.cursor().min.y - content_top;
+    let first = ((viewport.min.y - section_top) / ROW_HEIGHT)
+        .floor()
+        .max(0.0) as usize;
+    let last = ((viewport.max.y - section_top) / ROW_HEIGHT)
+        .ceil()
+        .max(0.0) as usize
+        + 1;
+    let first = first.min(count);
+    let last = last.min(count);
+
+    if first > 0 {
+        ui.add_space(first as f32 * ROW_HEIGHT);
+    }
+    ui.skip_ahead_auto_ids(first);
+    if last > first {
+        for member in iter.skip(first).take(last - first) {
+            draw_member_row(ui, theme, member);
+            *drawn += 1;
+        }
+    }
+    if last < count {
+        ui.add_space((count - last) as f32 * ROW_HEIGHT);
+    }
+    ui.skip_ahead_auto_ids(count - last);
+}
+
+fn members_inner(ui: &mut Ui, theme: &Theme, list: &[Member], group_by_status: bool) -> usize {
     let m = &theme.metrics;
     let full = ui.available_rect_before_wrap();
     ui.painter()
         .rect_filled(full, CornerRadius::ZERO, theme.palette.bg_sidebar.0);
 
+    let mut drawn = 0usize;
     ui.vertical(|ui| {
         ui.add_space(16.0);
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .id_salt("nexus-members-scroll")
-            .show(ui, |ui| {
+            .show_viewport(ui, |ui, viewport| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let content_top = ui.cursor().min.y;
+
                 if !group_by_status {
                     ui.horizontal(|ui| {
                         ui.add_space(16.0);
@@ -132,56 +181,74 @@ pub fn members(ui: &mut Ui, theme: &Theme, list: &[Member], group_by_status: boo
                         );
                     });
                     ui.add_space(6.0);
-                    for member in list {
-                        draw_member_row(ui, theme, member);
-                    }
+                    draw_culled_section(
+                        ui,
+                        theme,
+                        viewport,
+                        content_top,
+                        list.len(),
+                        list.iter(),
+                        &mut drawn,
+                    );
                 } else {
-                    let online: Vec<&Member> = list
+                    let online_count = list
                         .iter()
                         .filter(|m| m.status != ui::Status::Offline)
-                        .collect();
-                    let offline: Vec<&Member> = list
-                        .iter()
-                        .filter(|m| m.status == ui::Status::Offline)
-                        .collect();
+                        .count();
+                    let offline_count = list.len() - online_count;
 
-                    if !online.is_empty() {
+                    if online_count > 0 {
                         ui.horizontal(|ui| {
                             ui.add_space(16.0);
                             ui.label(
-                                eframe::egui::RichText::new(format!("В СЕТИ — {}", online.len()))
+                                eframe::egui::RichText::new(format!("В СЕТИ — {online_count}"))
                                     .font(ui::bold(m.font_small))
                                     .color(theme.palette.text_faint.0),
                             );
                         });
                         ui.add_space(6.0);
-                        for member in online {
-                            draw_member_row(ui, theme, member);
-                        }
+                        draw_culled_section(
+                            ui,
+                            theme,
+                            viewport,
+                            content_top,
+                            online_count,
+                            list.iter().filter(|m| m.status != ui::Status::Offline),
+                            &mut drawn,
+                        );
                         ui.add_space(12.0);
                     }
 
-                    if !offline.is_empty() {
+                    if offline_count > 0 {
                         ui.horizontal(|ui| {
                             ui.add_space(16.0);
                             ui.label(
-                                eframe::egui::RichText::new(format!(
-                                    "НЕ В СЕТИ — {}",
-                                    offline.len()
-                                ))
-                                .font(ui::bold(m.font_small))
-                                .color(theme.palette.text_faint.0),
+                                eframe::egui::RichText::new(format!("НЕ В СЕТИ — {offline_count}"))
+                                    .font(ui::bold(m.font_small))
+                                    .color(theme.palette.text_faint.0),
                             );
                         });
                         ui.add_space(6.0);
-                        for member in offline {
-                            draw_member_row(ui, theme, member);
-                        }
+                        draw_culled_section(
+                            ui,
+                            theme,
+                            viewport,
+                            content_top,
+                            offline_count,
+                            list.iter().filter(|m| m.status == ui::Status::Offline),
+                            &mut drawn,
+                        );
                     }
                 }
                 ui.add_space(8.0);
             });
     });
+    drawn
+}
+
+/// Draw the member column.
+pub fn members(ui: &mut Ui, theme: &Theme, list: &[Member], group_by_status: bool) {
+    members_inner(ui, theme, list, group_by_status);
 }
 
 /// Placeholder used while no channel is open.
@@ -199,4 +266,60 @@ pub fn empty_members(ui: &mut Ui, theme: &Theme) {
         );
     });
     let _ = Icon::Members;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_members(count: usize) -> Vec<Member> {
+        (0..count)
+            .map(|i| Member {
+                name: format!("User {i}"),
+                color: Color32::LIGHT_BLUE,
+                avatar: None,
+                status: if i % 3 == 0 {
+                    ui::Status::Offline
+                } else {
+                    ui::Status::Online
+                },
+                bot: i % 5 == 0,
+                is_me: i == 0,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn viewport_culling_renders_only_visible_rows() {
+        let ctx = egui::Context::default();
+        crate::ui::install_fonts(&ctx);
+        let theme = crate::theme::builtin_themes().into_iter().next().unwrap();
+        let list = sample_members(500);
+        let raw_input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(240.0, 300.0))),
+            ..Default::default()
+        };
+
+        let mut drawn_grouped = 0usize;
+        let mut output = ctx.run_ui(raw_input.clone(), |ui| {
+            drawn_grouped = members_inner(ui, &theme, &list, true);
+        });
+        output.textures_delta.clear();
+        assert!(
+            drawn_grouped > 0 && drawn_grouped <= 16,
+            "expected only viewport-visible rows to render, got {drawn_grouped} of 500"
+        );
+        assert!(!output.shapes.is_empty());
+
+        let mut drawn_flat = 0usize;
+        let mut output_flat = ctx.run_ui(raw_input, |ui| {
+            drawn_flat = members_inner(ui, &theme, &list, false);
+        });
+        output_flat.textures_delta.clear();
+        assert!(
+            drawn_flat > 0 && drawn_flat <= 16,
+            "expected only viewport-visible flat rows to render, got {drawn_flat} of 500"
+        );
+        assert!(!output_flat.shapes.is_empty());
+    }
 }

@@ -9,7 +9,7 @@ use clap::Parser;
 use eframe::egui;
 use nexus_audio::{AudioEngine, DspConfig, EngineConfig, VoiceProcessor};
 use nexus_ui::{NexusApp, Prefs};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, OnceLock};
 use tracing_subscriber::EnvFilter;
 
 #[derive(Debug, Parser)]
@@ -113,8 +113,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|t| !t.trim().is_empty())
         .or_else(|| Some(prefs.token.clone()).filter(|t| !t.trim().is_empty()));
 
+    let waker: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
     let (evt_tx, evt_rx) = mpsc::channel();
-    let mut net_handle = net::spawn(evt_tx);
+    let mut net_handle = net::spawn(evt_tx, waker.clone());
     let cmd_tx = net_handle.cmd_tx.clone();
 
     // Hand the saved token to the worker so the client reconnects on start.
@@ -148,10 +149,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let theme_dir = cli.theme_dir.clone();
+    let app_waker = waker.clone();
     eframe::run_native(
         "Nexus",
         options,
         Box::new(move |cc| {
+            let _ = app_waker.set(cc.egui_ctx.clone());
             if let Some(dir) = theme_dir {
                 std::env::set_var("NEXUS_THEME_DIR", dir);
             }

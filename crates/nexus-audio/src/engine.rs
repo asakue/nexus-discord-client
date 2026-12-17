@@ -59,6 +59,9 @@ pub struct Receiver {
     rx: mpsc::Receiver<Inbound>,
     stop: Arc<AtomicBool>,
     packets: Arc<AtomicU64>,
+    received: Arc<AtomicU64>,
+    decrypt_errors: Arc<AtomicU64>,
+    bytes_in: Arc<AtomicU64>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -72,8 +75,14 @@ impl Receiver {
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
         let packets = Arc::new(AtomicU64::new(0));
+        let received = Arc::new(AtomicU64::new(0));
+        let decrypt_errors = Arc::new(AtomicU64::new(0));
+        let bytes_in = Arc::new(AtomicU64::new(0));
         let stop_flag = stop.clone();
         let counter = packets.clone();
+        let rx_counter = received.clone();
+        let err_counter = decrypt_errors.clone();
+        let bytes_counter = bytes_in.clone();
         let socket = Arc::new(socket);
         let crypto = VoiceCrypto::new(
             &key,
@@ -96,19 +105,31 @@ impl Receiver {
                 while !stop_flag.load(Ordering::Relaxed) {
                     match socket.recv_from(&mut buf) {
                         Ok((len, _)) => {
+                            rx_counter.fetch_add(1, Ordering::Relaxed);
+                            bytes_counter.fetch_add(len as u64, Ordering::Relaxed);
                             let Some(header) = crate::rtp::RtpHeader::parse(&buf[..len]) else {
                                 continue;
                             };
                             if header.ssrc == own_ssrc {
                                 continue;
                             }
-                            if let Ok(payload) = crypto.decrypt(&buf[..len]) {
-                                counter.fetch_add(1, Ordering::Relaxed);
-                                if tx
-                                    .send((header.ssrc, header.sequence, header.timestamp, payload))
-                                    .is_err()
-                                {
-                                    break;
+                            match crypto.decrypt(&buf[..len]) {
+                                Ok(payload) => {
+                                    counter.fetch_add(1, Ordering::Relaxed);
+                                    if tx
+                                        .send((
+                                            header.ssrc,
+                                            header.sequence,
+                                            header.timestamp,
+                                            payload,
+                                        ))
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                                Err(_) => {
+                                    err_counter.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
                         }
@@ -130,12 +151,27 @@ impl Receiver {
             rx,
             stop,
             packets,
+            received,
+            decrypt_errors,
+            bytes_in,
             handle,
         }
     }
 
     pub fn packets(&self) -> u64 {
         self.packets.load(Ordering::Relaxed)
+    }
+
+    pub fn received(&self) -> u64 {
+        self.received.load(Ordering::Relaxed)
+    }
+
+    pub fn decrypt_errors(&self) -> u64 {
+        self.decrypt_errors.load(Ordering::Relaxed)
+    }
+
+    pub fn bytes_in(&self) -> u64 {
+        self.bytes_in.load(Ordering::Relaxed)
     }
 }
 
@@ -175,6 +211,11 @@ pub struct AudioEngine {
     speakers: HashMap<u32, SpeakerStream>,
     archived_jitter: JitterStats,
     fifo: Vec<f32>,
+    raw_scratch: Vec<f32>,
+    frame_scratch: Vec<f32>,
+    inbound_scratch: Vec<Inbound>,
+    mixed_scratch: Vec<f32>,
+    speaker_pcm_scratch: Vec<f32>,
     last_stats: FrameStats,
     rx_level_db: f32,
     frames_sent: u64,
@@ -198,6 +239,11 @@ impl AudioEngine {
             speakers: HashMap::new(),
             archived_jitter: JitterStats::default(),
             fifo: Vec::with_capacity(FRAME_SAMPLES * 4),
+            raw_scratch: Vec::with_capacity(FRAME_SAMPLES * 8),
+            frame_scratch: vec![0.0; FRAME_SAMPLES],
+            inbound_scratch: Vec::with_capacity(16),
+            mixed_scratch: Vec::with_capacity(FRAME_SAMPLES * 2),
+            speaker_pcm_scratch: Vec::with_capacity(FRAME_SAMPLES * 2),
             last_stats: FrameStats::default(),
             rx_level_db: -100.0,
             frames_sent: 0,
@@ -257,6 +303,9 @@ impl AudioEngine {
     pub fn select_input(&mut self, name: Option<String>) -> Result<()> {
         self.config.input_device = name;
         self.mic = None;
+        self.fifo.clear();
+        self.upsampler.reset();
+        self.processor.reset();
         self.start()
     }
 
@@ -312,6 +361,14 @@ impl AudioEngine {
         self.level_history.lock().iter().copied().collect()
     }
 
+    pub fn copy_level_history_into(&self, out: &mut Vec<f32>) {
+        let hist = self.level_history.lock();
+        out.clear();
+        let (front, back) = hist.as_slices();
+        out.extend_from_slice(front);
+        out.extend_from_slice(back);
+    }
+
     /// Attach a negotiated voice session.
     pub fn connect_voice(&mut self, session: VoiceSession) -> Result<()> {
         let own_ssrc = session.ssrc;
@@ -338,7 +395,13 @@ impl AudioEngine {
     }
 
     pub fn transport_stats(&self) -> TransportStats {
-        self.sender.as_ref().map(|s| s.stats()).unwrap_or_default()
+        let mut stats = self.sender.as_ref().map(|s| s.stats()).unwrap_or_default();
+        if let Some(rx) = &self.receiver {
+            stats.received = rx.received();
+            stats.decrypt_errors = rx.decrypt_errors();
+            stats.bytes_in = rx.bytes_in();
+        }
+        stats
     }
 
     pub fn jitter_stats(&self) -> JitterStats {
@@ -387,10 +450,13 @@ impl AudioEngine {
     /// ring empty here instead of paying for a filter pass every frame.
     pub fn drain_idle(&mut self) {
         if let Some(mic) = &self.mic {
-            let mut raw = Vec::new();
-            mic.shared.drain_into(96_000, &mut raw);
-            if !raw.is_empty() {
-                let peak = raw.iter().fold(0.0f32, |acc, s| acc.max(s.abs()));
+            self.raw_scratch.clear();
+            mic.shared.drain_into(96_000, &mut self.raw_scratch);
+            if !self.raw_scratch.is_empty() {
+                let peak = self
+                    .raw_scratch
+                    .iter()
+                    .fold(0.0f32, |acc, s| acc.max(s.abs()));
                 self.last_stats.input_db = 20.0 * peak.max(1e-6).log10();
                 self.last_stats.peak = peak;
             }
@@ -398,33 +464,45 @@ impl AudioEngine {
         self.fifo.clear();
     }
 
+    fn drain_capture_into_fifo(&mut self, shared: &CaptureShared, sample_rate: u32) {
+        const MAX_CAPTURE_BACKLOG: usize = FRAME_SAMPLES * 8;
+        if shared.buffered() > MAX_CAPTURE_BACKLOG {
+            shared.discard_excess(MAX_CAPTURE_BACKLOG);
+        }
+        self.raw_scratch.clear();
+        shared.drain_into(MAX_CAPTURE_BACKLOG, &mut self.raw_scratch);
+        if !self.raw_scratch.is_empty() {
+            if sample_rate == 48_000 {
+                self.fifo.extend_from_slice(&self.raw_scratch);
+            } else {
+                self.upsampler.process(&self.raw_scratch, &mut self.fifo);
+            }
+        }
+    }
+
     pub fn tick(&mut self) -> TickReport {
         let mut report = TickReport::default();
 
         // ---- capture ----------------------------------------------------
         if let Some(mic) = &self.mic {
-            let mut raw = Vec::with_capacity(FRAME_SAMPLES * 2);
-            let want = (FRAME_SAMPLES * 8).min(96_000);
-            mic.shared.drain_into(want, &mut raw);
-            if !raw.is_empty() {
-                if mic.sample_rate == 48_000 {
-                    self.fifo.extend_from_slice(&raw);
-                } else {
-                    self.upsampler.process(&raw, &mut self.fifo);
-                }
-            }
+            let shared = mic.shared.clone();
+            let rate = mic.sample_rate;
+            self.drain_capture_into_fifo(&shared, rate);
         }
 
         let gate_open = !self.config.muted
             && (!self.config.push_to_talk || self.ptt_active)
             && self.sender.is_some();
 
-        while self.fifo.len() >= FRAME_SAMPLES {
-            let mut frame: Vec<f32> = self.fifo.drain(..FRAME_SAMPLES).collect();
-            let stats = self.processor.process(&mut frame);
+        let mut pos = 0usize;
+        while pos + FRAME_SAMPLES <= self.fifo.len() {
+            self.frame_scratch
+                .copy_from_slice(&self.fifo[pos..pos + FRAME_SAMPLES]);
+            pos += FRAME_SAMPLES;
+            let stats = self.processor.process(&mut self.frame_scratch);
             self.last_stats = stats;
             if gate_open {
-                match self.codec.encode(&frame) {
+                match self.codec.encode(&self.frame_scratch) {
                     Ok(packet) => {
                         if let Some(sender) = &mut self.sender {
                             let level =
@@ -442,6 +520,9 @@ impl AudioEngine {
                 }
             }
         }
+        if pos > 0 {
+            self.fifo.drain(..pos);
+        }
 
         // Keep the last ~2 s of the microphone level for the UI graph.
         {
@@ -453,15 +534,15 @@ impl AudioEngine {
         }
 
         // ---- playback (multi-speaker mix by SSRC) -----------------------
-        let mut inbound: Vec<Inbound> = Vec::new();
+        self.inbound_scratch.clear();
         if let Some(rx) = &self.receiver {
             while let Ok(packet) = rx.rx.try_recv() {
-                inbound.push(packet);
+                self.inbound_scratch.push(packet);
             }
         }
         let jitter_target = self.config.jitter_target;
         let now = Instant::now();
-        for (ssrc, seq, _ts, payload) in inbound {
+        for (ssrc, seq, _ts, payload) in self.inbound_scratch.drain(..) {
             let stream = self.speakers.entry(ssrc).or_insert_with(|| SpeakerStream {
                 jitter: JitterBuffer::new(jitter_target),
                 codec: codec::default_codec(),
@@ -486,36 +567,47 @@ impl AudioEngine {
             }
         });
 
-        let mut mixed: Vec<f32> = Vec::new();
-        let mut speaker_pcm: Vec<f32> = Vec::new();
+        self.mixed_scratch.clear();
         let mut played = 0usize;
         for speaker in self.speakers.values_mut() {
-            speaker_pcm.clear();
+            self.speaker_pcm_scratch.clear();
             while let Some((_seq, payload)) = speaker.jitter.pop() {
-                let before = speaker_pcm.len();
-                if speaker.codec.decode(&payload, &mut speaker_pcm).is_ok()
-                    && speaker_pcm.len() > before
+                let before = self.speaker_pcm_scratch.len();
+                if speaker
+                    .codec
+                    .decode(&payload, &mut self.speaker_pcm_scratch)
+                    .is_ok()
+                    && self.speaker_pcm_scratch.len() > before
                 {
                     played += 1;
                 }
             }
-            if !speaker_pcm.is_empty() {
-                if mixed.len() < speaker_pcm.len() {
-                    mixed.resize(speaker_pcm.len(), 0.0);
+            if !self.speaker_pcm_scratch.is_empty() {
+                if self.mixed_scratch.len() < self.speaker_pcm_scratch.len() {
+                    self.mixed_scratch
+                        .resize(self.speaker_pcm_scratch.len(), 0.0);
                 }
-                for (dst, src) in mixed.iter_mut().zip(speaker_pcm.iter()) {
+                for (dst, src) in self
+                    .mixed_scratch
+                    .iter_mut()
+                    .zip(self.speaker_pcm_scratch.iter())
+                {
                     *dst = (*dst + *src).clamp(-1.0, 1.0);
                 }
             }
         }
-        if !mixed.is_empty() {
-            let rms = (mixed.iter().map(|s| s * s).sum::<f32>() / mixed.len() as f32).sqrt();
+        if !self.mixed_scratch.is_empty() {
+            let rms = (self.mixed_scratch.iter().map(|s| s * s).sum::<f32>()
+                / self.mixed_scratch.len() as f32)
+                .sqrt();
             self.rx_level_db = 20.0 * rms.max(1e-9).log10();
             if !self.config.deafened {
                 if let Some(player) = &mut self.player {
-                    player.push_pcm(&mixed);
+                    player.push_pcm(&self.mixed_scratch);
                 }
             }
+        } else {
+            self.rx_level_db = -100.0;
         }
         report.frames_played = played;
         report.input = self.last_stats;
@@ -538,5 +630,146 @@ pub fn wait_until(deadline: Instant) {
     let now = Instant::now();
     if deadline > now {
         std::thread::sleep(deadline - now);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rtp::CryptoMode;
+
+    #[test]
+    fn select_input_resets_fifo_upsampler_and_processor() {
+        let mut engine = AudioEngine::new(EngineConfig::default());
+        engine.fifo.extend_from_slice(&[0.5; 400]);
+
+        // Prime upsampler (44.1k -> 48k) with buffered partial input.
+        engine.upsampler = Resampler::new(44_100, 48_000);
+        let mut tmp = Vec::new();
+        engine.upsampler.process(&[0.25; 100], &mut tmp);
+
+        // Prime processor state with a loud frame so AGC/VAD/denoiser state diverges from fresh.
+        let mut loud = vec![0.4f32; FRAME_SAMPLES];
+        for _ in 0..10 {
+            engine.processor.process(&mut loud);
+        }
+
+        // Switching input (whether falling back to default device or failing in headless CI)
+        // must clear fifo and leave upsampler without stale buffered samples.
+        let _ = engine.select_input(Some("__nonexistent_test_device__".into()));
+        assert!(engine.fifo.is_empty());
+
+        let mut fresh_rs = Resampler::new(engine.upsampler.from_rate(), 48_000);
+        let mut expected = Vec::new();
+        fresh_rs.process(&[0.5; 32], &mut expected);
+        tmp.clear();
+        engine.upsampler.process(&[0.5; 32], &mut tmp);
+        assert_eq!(tmp, expected);
+
+        // Processor output on an identical frame should match a freshly constructed processor.
+        let mut probe_a = vec![0.1f32; FRAME_SAMPLES];
+        let mut probe_b = probe_a.clone();
+        let mut fresh = VoiceProcessor::new(48_000, engine.config.dsp.clone());
+        let stats_a = engine.processor.process(&mut probe_a);
+        let stats_b = fresh.process(&mut probe_b);
+        assert!((stats_a.gain_db - stats_b.gain_db).abs() < 1e-5);
+        assert!((stats_a.noise_db - stats_b.noise_db).abs() < 1e-5);
+    }
+
+    #[test]
+    fn tick_caps_capture_backlog_and_reuses_scratch() {
+        let mut engine = AudioEngine::new(EngineConfig::default());
+        let shared = CaptureShared::default();
+
+        // Push 20 frames of stale audio; marker 0.9 at the tail identifies newest samples.
+        let mut stale = vec![0.1f32; FRAME_SAMPLES * 12];
+        let recent = vec![0.9f32; FRAME_SAMPLES * 8];
+        stale.extend_from_slice(&recent);
+        shared.push_f32(&stale, 1);
+        assert_eq!(shared.buffered(), FRAME_SAMPLES * 20);
+
+        let raw_ptr = engine.raw_scratch.as_ptr();
+        engine.drain_capture_into_fifo(&shared, 48_000);
+
+        // Excess beyond FRAME_SAMPLES * 8 must be discarded, leaving only the newest 8 frames.
+        assert_eq!(shared.buffered(), 0);
+        assert_eq!(engine.fifo.len(), FRAME_SAMPLES * 8);
+        assert!(engine.fifo.iter().all(|&s| (s - 0.9).abs() < 1e-6));
+        assert_eq!(engine.raw_scratch.as_ptr(), raw_ptr);
+    }
+
+    #[test]
+    fn rx_level_db_decays_to_silence_when_mixed_is_empty() {
+        let mut engine = AudioEngine::new(EngineConfig::default());
+        let mut pcm_codec = codec::PcmCodec;
+        let tone: Vec<f32> = (0..FRAME_SAMPLES)
+            .map(|i| 0.5 * (std::f32::consts::TAU * 440.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let pkt = pcm_codec.encode(&tone).unwrap();
+
+        let mut jitter = JitterBuffer::new(0);
+        jitter.push(1, pkt);
+        engine.speakers.insert(
+            42,
+            SpeakerStream {
+                jitter,
+                codec: codec::default_codec(),
+                last_active: Instant::now(),
+            },
+        );
+
+        let report1 = engine.tick();
+        assert_eq!(report1.frames_played, 1);
+        assert!(
+            report1.rx_level_db > -30.0,
+            "expected audible rx_level_db, got {}",
+            report1.rx_level_db
+        );
+
+        // Next tick has no inbound audio -> mixed is empty -> rx_level_db resets to -100.0.
+        let report2 = engine.tick();
+        assert_eq!(report2.frames_played, 0);
+        assert_eq!(report2.rx_level_db, -100.0);
+        assert_eq!(engine.rx_level_db(), -100.0);
+    }
+
+    #[test]
+    fn receiver_updates_transport_stats_counters() {
+        let key = [7u8; 32];
+        let rx_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx_addr = rx_sock.local_addr().unwrap();
+        let tx_sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+
+        let mut engine = AudioEngine::new(EngineConfig::default());
+        engine.receiver = Some(Receiver::spawn(
+            rx_sock,
+            key,
+            VoiceEncryptionMode::Xsalsa20Poly1305,
+            9999,
+        ));
+
+        let mut sender_crypto = VoiceCrypto::new(&key, CryptoMode::Normal);
+        let valid_pkt = sender_crypto.encrypt(1, 960, 1234, None, b"hi").unwrap();
+        let mut bad_pkt = valid_pkt.clone();
+        let last = bad_pkt.len() - 1;
+        bad_pkt[last] ^= 0xFF;
+
+        tx_sock.send_to(&valid_pkt, rx_addr).unwrap();
+        tx_sock.send_to(&bad_pkt, rx_addr).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let stats = engine.transport_stats();
+            if stats.received >= 2 && stats.decrypt_errors >= 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let stats = engine.transport_stats();
+        assert_eq!(stats.received, 2);
+        assert_eq!(stats.decrypt_errors, 1);
+        assert_eq!(stats.bytes_in, (valid_pkt.len() + bad_pkt.len()) as u64);
+        assert_eq!(engine.rtp_packets_in(), 1);
     }
 }

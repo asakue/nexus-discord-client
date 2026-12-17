@@ -66,16 +66,84 @@ impl Serialize for Id {
 impl<'de> Deserialize<'de> for Id {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         // Discord sends ids as strings, but some endpoints use numbers.
-        let v = serde_json::Value::deserialize(d)?;
-        match v {
-            serde_json::Value::String(s) => {
-                s.parse::<u64>().map(Id).map_err(serde::de::Error::custom)
+        struct IdVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for IdVisitor {
+            type Value = Id;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a snowflake string or unsigned 64-bit integer")
             }
-            serde_json::Value::Number(n) => n
-                .as_u64()
-                .map(Id)
-                .ok_or_else(|| serde::de::Error::custom("bad snowflake number")),
-            other => Err(serde::de::Error::custom(format!("bad snowflake: {other}"))),
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(Id(v))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                u64::try_from(v)
+                    .map(Id)
+                    .map_err(|_| E::custom("bad snowflake number"))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                v.parse::<u64>().map(Id).map_err(E::custom)
+            }
+
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                v: &'de str,
+            ) -> Result<Self::Value, E> {
+                self.visit_str(v)
+            }
         }
+
+        d.deserialize_any(IdVisitor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deserializes_string_and_integer_snowflakes() {
+        let from_str: Id = serde_json::from_str(r#""123456789012345678""#).unwrap();
+        assert_eq!(from_str, Id(123_456_789_012_345_678));
+
+        let from_num: Id = serde_json::from_str("123456789012345678").unwrap();
+        assert_eq!(from_num, Id(123_456_789_012_345_678));
+
+        let from_zero: Id = serde_json::from_str("0").unwrap();
+        assert_eq!(from_zero, Id(0));
+
+        let from_max: Id = serde_json::from_str(&format!("\"{}\"", u64::MAX)).unwrap();
+        assert_eq!(from_max, Id(u64::MAX));
+    }
+
+    #[test]
+    fn deserializes_borrowed_and_escaped_strings() {
+        #[derive(Deserialize)]
+        struct Wrapper {
+            id: Id,
+        }
+        let w: Wrapper = serde_json::from_str(r#"{"id":"987654321"}"#).unwrap();
+        assert_eq!(w.id, Id(987_654_321));
+
+        // Escaped unicode digit triggers visit_string / visit_str path.
+        let escaped: Id = serde_json::from_str(r#""\u0034\u0032""#).unwrap();
+        assert_eq!(escaped, Id(42));
+    }
+
+    #[test]
+    fn rejects_invalid_snowflakes() {
+        assert!(serde_json::from_str::<Id>("-1").is_err());
+        assert!(serde_json::from_str::<Id>(r#""""#).is_err());
+        assert!(serde_json::from_str::<Id>(r#""not-a-number""#).is_err());
+        assert!(serde_json::from_str::<Id>(r#""12.34""#).is_err());
+        assert!(serde_json::from_str::<Id>("12.34").is_err());
+        assert!(serde_json::from_str::<Id>("true").is_err());
+        assert!(serde_json::from_str::<Id>("null").is_err());
+        assert!(serde_json::from_str::<Id>("{}").is_err());
+        assert!(serde_json::from_str::<Id>("[]").is_err());
     }
 }

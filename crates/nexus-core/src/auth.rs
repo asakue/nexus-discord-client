@@ -409,15 +409,7 @@ impl QrSession {
             .await
             .map_err(|e| Error::Ws(format!("remote auth: {e}")))?;
         let (mut write, mut read) = ws.split();
-        let private_key = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048)
-            .map_err(|e| Error::Other(format!("rsa key generation failed: {e}")))?;
-        let public_key = RsaPublicKey::from(&private_key);
-        // Discord expects SubjectPublicKeyInfo DER ("BEGIN PUBLIC KEY"), base64
-        // encoded without the PEM armour.
-        let der = public_key
-            .to_public_key_der()
-            .map_err(|e| Error::Other(format!("public key encoding failed: {e}")))?;
-        let encoded = base64::engine::general_purpose::STANDARD.encode(der.as_bytes());
+        let (private_key, encoded) = generate_qr_keypair().await?;
 
         // Wait for `hello`, then identify our key.
         let hello = tokio::time::timeout(
@@ -617,6 +609,23 @@ impl QrSession {
     }
 }
 
+async fn generate_qr_keypair() -> Result<(RsaPrivateKey, String)> {
+    tokio::task::spawn_blocking(|| {
+        let private_key = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048)
+            .map_err(|e| Error::Other(format!("rsa key generation failed: {e}")))?;
+        let public_key = RsaPublicKey::from(&private_key);
+        // Discord expects SubjectPublicKeyInfo DER ("BEGIN PUBLIC KEY"), base64
+        // encoded without the PEM armour.
+        let der = public_key
+            .to_public_key_der()
+            .map_err(|e| Error::Other(format!("public key encoding failed: {e}")))?;
+        let encoded = base64::engine::general_purpose::STANDARD.encode(der.as_bytes());
+        Ok((private_key, encoded))
+    })
+    .await
+    .map_err(|e| Error::Other(format!("rsa key generation task failed: {e}")))?
+}
+
 async fn read_until_hello(
     write: &mut futures_util::stream::SplitSink<
         tokio_tungstenite::WebSocketStream<
@@ -784,5 +793,25 @@ mod tests {
             .decode(&proof)
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn qr_keypair_generation_offloads_to_blocking_pool() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let _ = tx.send(());
+        });
+
+        let (key_res, tick_res) = tokio::join!(generate_qr_keypair(), rx.recv());
+        let (private_key, encoded) = key_res.unwrap();
+        assert_eq!(tick_res, Some(()));
+        assert!(!encoded.is_empty());
+        let raw = base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap();
+        let pubkey =
+            <RsaPublicKey as rsa::pkcs8::DecodePublicKey>::from_public_key_der(&raw).unwrap();
+        assert_eq!(pubkey, RsaPublicKey::from(&private_key));
     }
 }

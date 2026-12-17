@@ -38,7 +38,7 @@ pub struct PlaybackShared {
 impl Default for PlaybackShared {
     fn default() -> Self {
         PlaybackShared {
-            queue: Mutex::new(VecDeque::new()),
+            queue: Mutex::new(VecDeque::with_capacity(8192)),
             volume_bits: AtomicU32::new(1.0f32.to_bits()),
             underruns: AtomicU64::new(0),
             played: AtomicU64::new(0),
@@ -71,13 +71,20 @@ impl PlaybackShared {
 
     pub fn push(&self, samples: &[f32]) {
         const MAX: usize = 96_000; // 2 s at 48 kHz
-        let mut q = self.queue.lock();
-        for s in samples {
-            if q.len() >= MAX {
-                q.pop_front();
-            }
-            q.push_back(*s);
+        if samples.is_empty() {
+            return;
         }
+        let mut q = self.queue.lock();
+        if samples.len() >= MAX {
+            q.clear();
+            q.extend(samples[samples.len() - MAX..].iter().copied());
+            return;
+        }
+        let total = q.len() + samples.len();
+        if total > MAX {
+            q.drain(..total - MAX);
+        }
+        q.extend(samples.iter().copied());
     }
 
     pub fn clear(&self) {
@@ -90,24 +97,55 @@ impl PlaybackShared {
         let mut q = self.queue.lock();
         let ch = channels.max(1) as usize;
         let frames = out.len() / ch;
+        let avail = frames.min(q.len());
         let mut peak = 0f32;
-        for i in 0..frames {
-            let s = match q.pop_front() {
-                Some(s) => s * vol,
-                None => {
-                    if i == 0 {
-                        self.underruns.fetch_add(1, Ordering::Relaxed);
-                    }
-                    0.0
-                }
-            };
-            peak = peak.max(s.abs());
-            for c in 0..ch {
-                out[i * ch + c] = s;
-            }
+
+        if avail == 0 && frames > 0 {
+            self.underruns.fetch_add(1, Ordering::Relaxed);
         }
+
+        if avail > 0 {
+            let (front, back) = q.as_slices();
+            let front_n = avail.min(front.len());
+            let mut idx = 0usize;
+            for &raw in &front[..front_n] {
+                let s = raw * vol;
+                peak = peak.max(s.abs());
+                for c in 0..ch {
+                    out[idx * ch + c] = s;
+                }
+                idx += 1;
+            }
+            let back_n = avail - front_n;
+            if back_n > 0 {
+                for &raw in &back[..back_n] {
+                    let s = raw * vol;
+                    peak = peak.max(s.abs());
+                    for c in 0..ch {
+                        out[idx * ch + c] = s;
+                    }
+                    idx += 1;
+                }
+            }
+            q.drain(..avail);
+        }
+
+        if avail < frames {
+            out[avail * ch..frames * ch].fill(0.0);
+        }
+
         self.played.fetch_add(frames as u64, Ordering::Relaxed);
         self.peak_bits.store(peak.to_bits(), Ordering::Relaxed);
+    }
+
+    fn fill_i16(&self, data: &mut [i16], channels: u16, scratch: &mut Vec<f32>) {
+        if scratch.len() != data.len() {
+            scratch.resize(data.len(), 0.0);
+        }
+        self.fill(scratch, channels);
+        for (d, s) in data.iter_mut().zip(scratch.iter()) {
+            *d = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+        }
     }
 
     pub fn peak(&self) -> f32 {
@@ -168,15 +206,10 @@ impl Player {
             }
             cpal::SampleFormat::I16 => {
                 let shared = shared.clone();
+                let mut scratch = vec![0f32; 4096];
                 device.build_output_stream(
                     &config,
-                    move |data: &mut [i16], _| {
-                        let mut f = vec![0f32; data.len()];
-                        shared.fill(&mut f, channels);
-                        for (d, s) in data.iter_mut().zip(f.iter()) {
-                            *d = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
-                        }
-                    },
+                    move |data: &mut [i16], _| shared.fill_i16(data, channels, &mut scratch),
                     err_fn,
                     None,
                 )
@@ -259,5 +292,55 @@ mod tests {
         let mut out = vec![1f32; 2];
         shared.fill(&mut out, 1);
         assert_eq!(out, vec![0.0, 0.0]);
+    }
+
+    #[test]
+    fn bulk_push_caps_and_fills_across_wraparound() {
+        let shared = PlaybackShared::default();
+        let initial = vec![0.25f32; 8000];
+        shared.push(&initial);
+        let mut out = vec![0f32; 4000];
+        shared.fill(&mut out, 1);
+        assert_eq!(shared.queued(), 4000);
+
+        // Push enough to wrap around and also hit MAX cap (96_000).
+        let more = vec![0.5f32; 95_000];
+        shared.push(&more);
+        assert_eq!(shared.queued(), 96_000);
+
+        // First 1000 samples should still be 0.25, rest 0.5.
+        let mut head = vec![0f32; 1005];
+        shared.fill(&mut head, 1);
+        assert!(head[..1000].iter().all(|&s| (s - 0.25).abs() < 1e-6));
+        assert!(head[1000..].iter().all(|&s| (s - 0.5).abs() < 1e-6));
+    }
+
+    #[test]
+    fn fill_i16_reuses_scratch_without_reallocation() {
+        let shared = PlaybackShared::default();
+        shared.push(&[0.5, -0.5, 1.5, -1.5]);
+        let mut scratch = vec![0f32; 4096];
+        let initial_ptr = scratch.as_ptr();
+        let initial_cap = scratch.capacity();
+
+        let mut i16_out = vec![0i16; 8];
+        shared.fill_i16(&mut i16_out, 2, &mut scratch);
+        assert_eq!(scratch.as_ptr(), initial_ptr);
+        assert_eq!(scratch.capacity(), initial_cap);
+        assert_eq!(i16_out[0], 16383);
+        assert_eq!(i16_out[1], 16383);
+        assert_eq!(i16_out[2], -16383);
+        assert_eq!(i16_out[4], 32767);
+        assert_eq!(i16_out[6], -32767);
+
+        // Partial fill + underrun tail
+        shared.push(&[0.25]);
+        let mut partial = vec![99i16; 4];
+        shared.fill_i16(&mut partial, 2, &mut scratch);
+        assert_eq!(partial[0], 8191);
+        assert_eq!(partial[1], 8191);
+        assert_eq!(partial[2], 0);
+        assert_eq!(partial[3], 0);
+        assert_eq!(shared.underruns(), 0);
     }
 }
