@@ -3,8 +3,10 @@
 
 use crate::chat;
 use crate::theme::Theme;
-use crate::ui::{icons, Icon};
-use eframe::egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Ui, Vec2};
+use crate::ui::{icons, Icon, Status};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2,
+};
 use nexus_core::models::User;
 
 #[derive(Default)]
@@ -14,6 +16,7 @@ pub struct UserPanelAction {
     pub open_settings: bool,
     pub leave_voice: bool,
     pub voice_settings: bool,
+    pub set_status: Option<String>,
 }
 
 /// The voice status block: connection state, channel and the call controls.
@@ -109,6 +112,8 @@ pub fn user_panel(
     me: Option<&User>,
     muted: bool,
     deafened: bool,
+    current_status: &str,
+    status_menu_open: &mut bool,
 ) -> UserPanelAction {
     let mut action = UserPanelAction::default();
     let m = &theme.metrics;
@@ -127,6 +132,26 @@ pub fn user_panel(
         .map(|u| chat::user_color(theme, u))
         .unwrap_or_else(|| crate::ui::name_color(&name));
 
+    let profile_rect = Rect::from_min_max(
+        rect.min,
+        Pos2::new((rect.max.x - 104.0).max(rect.min.x + 60.0), rect.max.y),
+    );
+    let profile_resp = ui.interact(
+        profile_rect.shrink(3.0),
+        ui.scope_id().with("up-profile"),
+        Sense::click(),
+    );
+    if profile_resp.hovered() {
+        ui.painter().rect_filled(
+            profile_rect.shrink(3.0),
+            theme.radius(4.0),
+            theme.overlay(0.06),
+        );
+    }
+    if profile_resp.clicked() {
+        *status_menu_open = !*status_menu_open;
+    }
+
     let avatar_center = Pos2::new(rect.min.x + 8.0 + 16.0, rect.center().y);
     let avatar_url = me.and_then(|u| u.avatar_url(96));
     crate::ui::face(
@@ -136,11 +161,16 @@ pub fn user_panel(
         color,
         avatar_url.as_deref(),
     );
+    let status = match current_status {
+        "idle" => Status::Idle,
+        "dnd" => Status::Dnd,
+        "invisible" | "offline" => Status::Offline,
+        _ => Status::Online,
+    };
     let dot = Pos2::new(avatar_center.x + 11.0, avatar_center.y + 11.0);
     ui.painter()
         .circle_filled(dot, 7.0, theme.palette.bg_user_panel.0);
-    ui.painter()
-        .circle_filled(dot, 5.0, theme.palette.status_online.0);
+    ui.painter().circle_filled(dot, 5.0, status.color(theme));
 
     let text_x = rect.min.x + 8.0 + 40.0;
     let text_right = rect.max.x - 104.0;
@@ -162,6 +192,53 @@ pub fn user_panel(
         FontId::proportional(11.5),
         theme.palette.text_muted.0,
     );
+
+    if *status_menu_open {
+        let popup_pos = Pos2::new(rect.min.x + 6.0, rect.min.y - 126.0);
+        egui::Area::new(egui::Id::unique("user-status-popup"))
+            .fixed_pos(popup_pos)
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::NONE
+                    .fill(theme.floating())
+                    .stroke(Stroke::new(1.0, theme.palette.border.0))
+                    .corner_radius(theme.radius(6.0))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.set_width(176.0);
+                        for (code, label, st) in [
+                            ("online", "В сети", Status::Online),
+                            ("idle", "Не активен", Status::Idle),
+                            ("dnd", "Не беспокоить", Status::Dnd),
+                            ("invisible", "Невидимый", Status::Offline),
+                        ] {
+                            let active = current_status == code;
+                            let (r, resp) =
+                                ui.allocate_exact_size(Vec2::new(164.0, 26.0), Sense::click());
+                            if resp.hovered() || active {
+                                ui.painter()
+                                    .rect_filled(r, theme.radius(4.0), theme.overlay(0.08));
+                            }
+                            ui.painter().circle_filled(
+                                Pos2::new(r.min.x + 12.0, r.center().y),
+                                5.0,
+                                st.color(theme),
+                            );
+                            ui.painter().text(
+                                Pos2::new(r.min.x + 26.0, r.center().y),
+                                Align2::LEFT_CENTER,
+                                label,
+                                FontId::proportional(13.0),
+                                theme.text_strong(),
+                            );
+                            if resp.clicked() {
+                                action.set_status = Some(code.to_string());
+                                *status_menu_open = false;
+                            }
+                        }
+                    });
+            });
+    }
 
     let mut x = rect.max.x - 6.0;
     let mut slot = |ui: &mut Ui, icon: Icon, active: bool, tint: Option<Color32>| -> bool {

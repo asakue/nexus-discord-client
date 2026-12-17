@@ -56,7 +56,12 @@ pub fn titlebar(ui: &mut Ui, theme: &Theme) -> ChromeAction {
         } else {
             theme.palette.text_muted.0
         };
-        icons::draw(ui.painter(), r.shrink(13.0), icon, color);
+        icons::draw(
+            ui.painter(),
+            Rect::from_center_size(r.center(), Vec2::splat(13.0)),
+            icon,
+            color,
+        );
         resp.clicked()
     };
 
@@ -98,7 +103,7 @@ pub fn titlebar(ui: &mut Ui, theme: &Theme) -> ChromeAction {
     };
     icons::draw(
         ui.painter(),
-        Rect::from_center_size(minimize_rect.center(), Vec2::splat(24.0)),
+        Rect::from_center_size(minimize_rect.center(), Vec2::splat(13.0)),
         Icon::Minimize,
         line_color,
     );

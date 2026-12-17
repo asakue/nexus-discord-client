@@ -1203,7 +1203,17 @@ fn slug(name: &str) -> String {
             out.push('-');
         }
     }
-    out.trim_matches('-').to_string()
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        let mut hash: u32 = 0x811c9dc5;
+        for b in name.as_bytes() {
+            hash ^= *b as u32;
+            hash = hash.wrapping_mul(0x01000193);
+        }
+        format!("theme-{hash:08x}")
+    } else {
+        trimmed
+    }
 }
 
 pub fn whoami() -> String {
@@ -1331,6 +1341,14 @@ accent = "#ff0000"
         assert_eq!(parse_hex("#fff"), Some(Color32::from_rgb(255, 255, 255)));
         assert_eq!(Color::rgb(1, 2, 3).hex(), "#010203".to_string());
         assert!(parse_hex("zzz").is_none());
+    }
+
+    #[test]
+    fn non_ascii_theme_names_produce_valid_slugs() {
+        let s = slug("Ночная тема");
+        assert!(s.starts_with("theme-"));
+        assert!(!s.is_empty());
+        assert_eq!(slug("Discord Dark"), "discord-dark");
     }
 
     #[test]

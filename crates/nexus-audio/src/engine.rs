@@ -5,13 +5,14 @@ use crate::capture::{self, CaptureShared, Microphone};
 use crate::codec::{self, AudioCodec, FRAME_SAMPLES};
 use crate::dsp::resample::Resampler;
 use crate::dsp::{DspConfig, FrameStats, VoiceProcessor};
-use crate::jitter::JitterBuffer;
+use crate::jitter::{JitterBuffer, JitterStats};
 use crate::playback::{self, Player};
 use crate::rtp::VoiceCrypto;
 use crate::transport::{TransportStats, VoiceTransport};
 use crate::{AudioError, Result};
 use nexus_core::voice::{VoiceEncryptionMode, VoiceSession};
 use parking_lot::Mutex;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
@@ -51,7 +52,7 @@ impl Default for EngineConfig {
 }
 
 /// One received RTP packet, already decrypted.
-type Inbound = (u16, u32, Vec<u8>);
+type Inbound = (u32, u16, u32, Vec<u8>);
 
 /// Background thread that owns the receive half of the voice socket.
 pub struct Receiver {
@@ -77,6 +78,9 @@ impl Receiver {
         let crypto = VoiceCrypto::new(
             &key,
             match mode {
+                VoiceEncryptionMode::AeadXChaCha20Poly1305Rtpsize => {
+                    crate::rtp::CryptoMode::AeadXChaCha20Poly1305Rtpsize
+                }
                 VoiceEncryptionMode::Xsalsa20Poly1305 => crate::rtp::CryptoMode::Normal,
                 VoiceEncryptionMode::Xsalsa20Poly1305Lite => crate::rtp::CryptoMode::Lite,
                 VoiceEncryptionMode::Xsalsa20Poly1305Suffix => crate::rtp::CryptoMode::Suffix,
@@ -101,7 +105,7 @@ impl Receiver {
                             if let Ok(payload) = crypto.decrypt(&buf[..len]) {
                                 counter.fetch_add(1, Ordering::Relaxed);
                                 if tx
-                                    .send((header.sequence, header.timestamp, payload))
+                                    .send((header.ssrc, header.sequence, header.timestamp, payload))
                                     .is_err()
                                 {
                                     break;
@@ -153,6 +157,12 @@ pub struct TickReport {
     pub rx_level_db: f32,
 }
 
+struct SpeakerStream {
+    jitter: JitterBuffer,
+    codec: Box<dyn AudioCodec>,
+    last_active: Instant,
+}
+
 pub struct AudioEngine {
     pub config: EngineConfig,
     mic: Option<Microphone>,
@@ -162,18 +172,21 @@ pub struct AudioEngine {
     codec: Box<dyn AudioCodec>,
     sender: Option<VoiceTransport>,
     receiver: Option<Receiver>,
-    jitter: JitterBuffer,
+    speakers: HashMap<u32, SpeakerStream>,
+    archived_jitter: JitterStats,
     fifo: Vec<f32>,
     last_stats: FrameStats,
     rx_level_db: f32,
     frames_sent: u64,
     ptt_active: bool,
-    level_history: Arc<Mutex<Vec<f32>>>,
+    level_history: Arc<Mutex<VecDeque<f32>>>,
 }
 
 impl AudioEngine {
     pub fn new(config: EngineConfig) -> Self {
         let processor = VoiceProcessor::new(48_000, config.dsp.clone());
+        let mut hist = VecDeque::with_capacity(96);
+        hist.resize(96, -100.0);
         AudioEngine {
             upsampler: Resampler::new(48_000, 48_000),
             processor,
@@ -182,14 +195,15 @@ impl AudioEngine {
             player: None,
             sender: None,
             receiver: None,
-            jitter: JitterBuffer::new(config.jitter_target),
+            speakers: HashMap::new(),
+            archived_jitter: JitterStats::default(),
             fifo: Vec::with_capacity(FRAME_SAMPLES * 4),
             last_stats: FrameStats::default(),
             rx_level_db: -100.0,
             frames_sent: 0,
             ptt_active: false,
             config,
-            level_history: Arc::new(Mutex::new(vec![-100.0; 96])),
+            level_history: Arc::new(Mutex::new(hist)),
         }
     }
 
@@ -291,11 +305,11 @@ impl AudioEngine {
     }
 
     pub fn capture_shared(&self) -> Option<&CaptureShared> {
-        None
+        self.mic.as_ref().map(|m| m.shared.as_ref())
     }
 
     pub fn level_history(&self) -> Vec<f32> {
-        self.level_history.lock().clone()
+        self.level_history.lock().iter().copied().collect()
     }
 
     /// Attach a negotiated voice session.
@@ -306,7 +320,8 @@ impl AudioEngine {
         let socket = session.socket.as_ref().try_clone()?;
         self.sender = Some(VoiceTransport::new(session, self.config.audio_level_ext)?);
         self.receiver = Some(Receiver::spawn(socket, key, mode, own_ssrc));
-        self.jitter = JitterBuffer::new(self.config.jitter_target);
+        self.speakers.clear();
+        self.archived_jitter = JitterStats::default();
         info!(ssrc = own_ssrc, "voice transport attached");
         Ok(())
     }
@@ -314,7 +329,7 @@ impl AudioEngine {
     pub fn disconnect_voice(&mut self) {
         self.sender = None;
         self.receiver = None;
-        self.jitter.clear();
+        self.speakers.clear();
         self.fifo.clear();
     }
 
@@ -326,8 +341,20 @@ impl AudioEngine {
         self.sender.as_ref().map(|s| s.stats()).unwrap_or_default()
     }
 
-    pub fn jitter_stats(&self) -> crate::jitter::JitterStats {
-        self.jitter.stats()
+    pub fn jitter_stats(&self) -> JitterStats {
+        let mut agg = self.archived_jitter;
+        agg.target = self.config.jitter_target;
+        for speaker in self.speakers.values() {
+            let s = speaker.jitter.stats();
+            agg.received += s.received;
+            agg.lost += s.lost;
+            agg.late += s.late;
+            agg.reordered += s.reordered;
+            agg.played += s.played;
+            agg.depth += s.depth;
+            agg.peak_latency_packets = agg.peak_latency_packets.max(s.peak_latency_packets);
+        }
+        agg
     }
 
     pub fn rtp_packets_in(&self) -> u64 {
@@ -419,37 +446,74 @@ impl AudioEngine {
         // Keep the last ~2 s of the microphone level for the UI graph.
         {
             let mut hist = self.level_history.lock();
-            hist.push(self.last_stats.input_db);
+            hist.push_back(self.last_stats.input_db);
             if hist.len() > 96 {
-                hist.remove(0);
+                hist.pop_front();
             }
         }
 
-        // ---- playback ---------------------------------------------------
+        // ---- playback (multi-speaker mix by SSRC) -----------------------
         let mut inbound: Vec<Inbound> = Vec::new();
         if let Some(rx) = &self.receiver {
             while let Ok(packet) = rx.rx.try_recv() {
                 inbound.push(packet);
             }
         }
-        for (seq, _ts, payload) in inbound {
-            self.jitter.push(seq, payload);
+        let jitter_target = self.config.jitter_target;
+        let now = Instant::now();
+        for (ssrc, seq, _ts, payload) in inbound {
+            let stream = self.speakers.entry(ssrc).or_insert_with(|| SpeakerStream {
+                jitter: JitterBuffer::new(jitter_target),
+                codec: codec::default_codec(),
+                last_active: now,
+            });
+            stream.last_active = now;
+            stream.jitter.push(seq, payload);
         }
 
-        let mut decoded: Vec<f32> = Vec::new();
+        // Evict speakers silent for > 30s and preserve their stats.
+        self.speakers.retain(|_, speaker| {
+            if speaker.last_active.elapsed() < Duration::from_secs(30) {
+                true
+            } else {
+                let s = speaker.jitter.stats();
+                self.archived_jitter.received += s.received;
+                self.archived_jitter.lost += s.lost;
+                self.archived_jitter.late += s.late;
+                self.archived_jitter.reordered += s.reordered;
+                self.archived_jitter.played += s.played;
+                false
+            }
+        });
+
+        let mut mixed: Vec<f32> = Vec::new();
+        let mut speaker_pcm: Vec<f32> = Vec::new();
         let mut played = 0usize;
-        while let Some((_seq, payload)) = self.jitter.pop() {
-            let before = decoded.len();
-            if self.codec.decode(&payload, &mut decoded).is_ok() && decoded.len() > before {
-                played += 1;
+        for speaker in self.speakers.values_mut() {
+            speaker_pcm.clear();
+            while let Some((_seq, payload)) = speaker.jitter.pop() {
+                let before = speaker_pcm.len();
+                if speaker.codec.decode(&payload, &mut speaker_pcm).is_ok()
+                    && speaker_pcm.len() > before
+                {
+                    played += 1;
+                }
+            }
+            if !speaker_pcm.is_empty() {
+                if mixed.len() < speaker_pcm.len() {
+                    mixed.resize(speaker_pcm.len(), 0.0);
+                }
+                for (dst, src) in mixed.iter_mut().zip(speaker_pcm.iter()) {
+                    *dst = (*dst + *src).clamp(-1.0, 1.0);
+                }
             }
         }
-        if !decoded.is_empty() {
-            let rms = (decoded.iter().map(|s| s * s).sum::<f32>() / decoded.len() as f32).sqrt();
+        if !mixed.is_empty() {
+            let rms = (mixed.iter().map(|s| s * s).sum::<f32>() / mixed.len() as f32).sqrt();
             self.rx_level_db = 20.0 * rms.max(1e-9).log10();
             if !self.config.deafened {
                 if let Some(player) = &mut self.player {
-                    player.push_pcm(&decoded);
+                    player.push_pcm(&mixed);
                 }
             }
         }

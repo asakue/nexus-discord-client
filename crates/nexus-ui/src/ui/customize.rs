@@ -729,9 +729,9 @@ pub fn audio_editor(ui: &mut Ui, theme: &Theme, args: &mut settings::Args<'_>) {
          AGC с лимитером, трёхполосный эквалайзер. Значения применяются к захвату сразу.",
     );
 
-    let stats = args.engine.last_stats();
+    let snap = args.audio.snapshot();
+    let stats = snap.last_stats;
     editors::heading(ui, theme, "Уровень микрофона");
-    let history = args.engine.level_history();
     widgets::level_meter(
         ui,
         ui.available_width().min(420.0),
@@ -742,7 +742,7 @@ pub fn audio_editor(ui: &mut Ui, theme: &Theme, args: &mut settings::Args<'_>) {
     ui.add_space(6.0);
     widgets::history_bars(
         ui,
-        &history,
+        &snap.level_history,
         Vec2::new(ui.available_width().min(420.0), 34.0),
         theme,
     );
@@ -926,16 +926,15 @@ pub fn audio_editor(ui: &mut Ui, theme: &Theme, args: &mut settings::Args<'_>) {
     );
 
     if dirty {
-        args.engine.set_dsp(args.prefs.dsp.clone());
+        args.audio.set_dsp(args.prefs.dsp.clone());
     }
     ui.add_space(10.0);
     editors::heading(ui, theme, "Кривая");
-    let processor = args.engine.processor();
-    widgets::eq_curve(ui, processor, theme, 90.0);
+    widgets::eq_curve(ui, &snap.eq_curve, theme, 90.0);
     ui.add_space(8.0);
     if editors::plain_button(ui, theme, "Сбросить обработку") {
         args.prefs.dsp = nexus_audio::DspConfig::default();
-        args.engine.set_dsp(args.prefs.dsp.clone());
+        args.audio.set_dsp(args.prefs.dsp.clone());
     }
     let _ = Color::rgb;
     let _ = Color32::WHITE;

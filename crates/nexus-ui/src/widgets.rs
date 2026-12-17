@@ -162,8 +162,8 @@ pub fn swatches(ui: &mut Ui, colors: &[Color32], size: f32) {
     });
 }
 
-/// Draw the live EQ magnitude response.
-pub fn eq_curve(ui: &mut Ui, processor: &nexus_audio::VoiceProcessor, theme: &Theme, height: f32) {
+/// Draw the live EQ magnitude response from precomputed `(freq_hz, db)` points.
+pub fn eq_curve(ui: &mut Ui, curve: &[(f32, f32)], theme: &Theme, height: f32) {
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
     let painter = ui.painter();
@@ -201,13 +201,17 @@ pub fn eq_curve(ui: &mut Ui, processor: &nexus_audio::VoiceProcessor, theme: &Th
         );
     }
 
-    let points: Vec<egui::Pos2> = (0..96)
-        .map(|i| {
-            let t = i as f32 / 95.0;
-            let f = min_f * (max_f / min_f).powf(t);
-            egui::pos2(to_x(f), to_y(processor.eq_response_db(f)))
-        })
-        .collect();
+    let points: Vec<egui::Pos2> = if curve.is_empty() {
+        vec![
+            egui::pos2(rect.left(), to_y(0.0)),
+            egui::pos2(rect.right(), to_y(0.0)),
+        ]
+    } else {
+        curve
+            .iter()
+            .map(|(f, db)| egui::pos2(to_x(*f), to_y(*db)))
+            .collect()
+    };
     painter.add(egui::Shape::line(
         points,
         Stroke::new(2.0, theme.palette.accent.0),

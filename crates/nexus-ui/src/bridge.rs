@@ -1,6 +1,6 @@
 //! The contract between the UI and the networking worker thread.
 
-use nexus_core::models::{Channel, Event, Guild, Message, User};
+use nexus_core::models::{Channel, Event, Guild, GuildMember, Message, UploadFile, User};
 use nexus_core::voice::VoiceSession;
 use nexus_core::Id;
 
@@ -38,6 +38,28 @@ pub enum UiCommand {
         channel: Id,
         content: String,
         reply: Option<Id>,
+        files: Vec<UploadFile>,
+    },
+    EditMessage {
+        channel: Id,
+        message: Id,
+        content: String,
+    },
+    DeleteMessage {
+        channel: Id,
+        message: Id,
+    },
+    ToggleReaction {
+        channel: Id,
+        message: Id,
+        emoji: String,
+        remove: bool,
+    },
+    FetchPins {
+        channel: Id,
+    },
+    FetchGuildMembers {
+        guild: Id,
     },
     Typing {
         channel: Id,
@@ -93,6 +115,14 @@ pub enum UiEvent {
         messages: Vec<Message>,
         /// Older messages fetched for infinite scroll.
         prepend: bool,
+    },
+    PinnedMessages {
+        channel: Id,
+        messages: Vec<Message>,
+    },
+    GuildMembers {
+        guild: Id,
+        members: Vec<GuildMember>,
     },
     MessageSent(Message),
     Gateway(Event),

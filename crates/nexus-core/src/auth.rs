@@ -409,8 +409,7 @@ impl QrSession {
             .await
             .map_err(|e| Error::Ws(format!("remote auth: {e}")))?;
         let (mut write, mut read) = ws.split();
-        let mut rng = rand::thread_rng();
-        let private_key = RsaPrivateKey::new(&mut rng, 2048)
+        let private_key = RsaPrivateKey::new(&mut rand::rngs::OsRng, 2048)
             .map_err(|e| Error::Other(format!("rsa key generation failed: {e}")))?;
         let public_key = RsaPublicKey::from(&private_key);
         // Discord expects SubjectPublicKeyInfo DER ("BEGIN PUBLIC KEY"), base64

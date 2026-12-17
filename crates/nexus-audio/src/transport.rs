@@ -31,6 +31,9 @@ pub struct VoiceTransport {
 
 fn crypto_mode(mode: VoiceEncryptionMode) -> crate::rtp::CryptoMode {
     match mode {
+        VoiceEncryptionMode::AeadXChaCha20Poly1305Rtpsize => {
+            crate::rtp::CryptoMode::AeadXChaCha20Poly1305Rtpsize
+        }
         VoiceEncryptionMode::Xsalsa20Poly1305 => crate::rtp::CryptoMode::Normal,
         VoiceEncryptionMode::Xsalsa20Poly1305Lite => crate::rtp::CryptoMode::Lite,
         VoiceEncryptionMode::Xsalsa20Poly1305Suffix => crate::rtp::CryptoMode::Suffix,

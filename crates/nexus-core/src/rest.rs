@@ -2,7 +2,7 @@
 
 use crate::error::{Error, Result};
 use crate::ids::Id;
-use crate::models::{Attachment, Channel, Guild, Message, UploadFile, User};
+use crate::models::{Attachment, Channel, Guild, GuildMember, Message, UploadFile, User};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
@@ -152,9 +152,37 @@ impl RateLimiter {
     }
 }
 
+const MAX_DOWNLOAD_BYTES: usize = 25 * 1024 * 1024;
+
+const ALLOWED_CDN_HOSTS: &[&str] = &[
+    "cdn.discordapp.com",
+    "media.discordapp.net",
+    "images-ext-1.discordapp.net",
+    "images-ext-2.discordapp.net",
+    "attachments.discordapp.net",
+];
+
+/// Validate that a URL points strictly to an HTTPS Discord CDN host with no userinfo.
+pub fn is_allowed_cdn_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    ALLOWED_CDN_HOSTS.contains(&host.as_str())
+}
+
 #[derive(Clone)]
 pub struct Rest {
     http: reqwest::Client,
+    cdn: reqwest::Client,
     token: String,
     scheme: AuthScheme,
     limiter: Arc<RateLimiter>,
@@ -181,11 +209,16 @@ impl Rest {
             return Err(Error::Unauthorized);
         }
 
+        let auth_header_value = match scheme {
+            AuthScheme::Bot => format!("Bot {token}"),
+            AuthScheme::User => token.clone(),
+        };
+        let mut auth_val =
+            HeaderValue::from_str(&auth_header_value).map_err(|e| Error::Other(e.to_string()))?;
+        auth_val.set_sensitive(true);
+
         let mut headers = HeaderMap::new();
-        headers.insert(
-            AUTHORIZATION,
-            HeaderValue::from_str(&token).map_err(|e| Error::Other(e.to_string()))?,
-        );
+        headers.insert(AUTHORIZATION, auth_val);
         headers.insert(
             reqwest::header::USER_AGENT,
             HeaderValue::from_static(
@@ -206,8 +239,19 @@ impl Rest {
             .timeout(Duration::from_secs(30))
             .build()?;
 
+        let mut cdn_headers = HeaderMap::new();
+        cdn_headers.insert(
+            reqwest::header::USER_AGENT,
+            HeaderValue::from_static("Mozilla/5.0 (Windows NT 10.0; Win64; x64) nexus/0.1"),
+        );
+        let cdn = reqwest::Client::builder()
+            .default_headers(cdn_headers)
+            .timeout(Duration::from_secs(20))
+            .build()?;
+
         Ok(Rest {
             http,
+            cdn,
             token,
             scheme,
             limiter: Arc::new(RateLimiter::default()),
@@ -392,16 +436,7 @@ impl Rest {
     }
 
     pub async fn add_reaction(&self, channel: Id, message: Id, emoji: &str) -> Result<()> {
-        let encoded: String = emoji
-            .bytes()
-            .map(|b| {
-                if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
-                    (b as char).to_string()
-                } else {
-                    format!("%{b:02X}")
-                }
-            })
-            .collect();
+        let encoded = encode_emoji(emoji);
         let _: Value = self
             .send(
                 Method::PUT,
@@ -409,6 +444,31 @@ impl Rest {
             )
             .await?;
         Ok(())
+    }
+
+    pub async fn remove_reaction(&self, channel: Id, message: Id, emoji: &str) -> Result<()> {
+        let encoded = encode_emoji(emoji);
+        let _: Value = self
+            .send(
+                Method::DELETE,
+                &format!("/channels/{channel}/messages/{message}/reactions/{encoded}/@me"),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn pinned_messages(&self, channel: Id) -> Result<Vec<Message>> {
+        self.send(Method::GET, &format!("/channels/{channel}/pins"))
+            .await
+    }
+
+    pub async fn guild_members(&self, guild: Id, limit: u16) -> Result<Vec<GuildMember>> {
+        let limit = limit.clamp(1, 1000);
+        self.send(
+            Method::GET,
+            &format!("/guilds/{guild}/members?limit={limit}"),
+        )
+        .await
     }
 
     pub async fn trigger_typing(&self, channel: Id) -> Result<()> {
@@ -424,16 +484,31 @@ impl Rest {
             .await
     }
 
-    /// Download an attachment (cdn host, no auth header needed).
+    /// Download an attachment from an allowed Discord CDN host without sending auth headers.
     pub async fn download(&self, url: &str) -> Result<Vec<u8>> {
-        let resp = self.http.get(url).send().await?;
+        if !is_allowed_cdn_url(url) {
+            return Err(Error::Other("blocked non-CDN download URL".into()));
+        }
+        let mut resp = self.cdn.get(url).send().await?;
         if !resp.status().is_success() {
             return Err(Error::Api {
                 status: resp.status().as_u16(),
                 body: "attachment download failed".into(),
             });
         }
-        Ok(resp.bytes().await?.to_vec())
+        if let Some(len) = resp.content_length() {
+            if len > MAX_DOWNLOAD_BYTES as u64 {
+                return Err(Error::Other("attachment exceeds 25 MiB limit".into()));
+            }
+        }
+        let mut out = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            if out.len().saturating_add(chunk.len()) > MAX_DOWNLOAD_BYTES {
+                return Err(Error::Other("attachment exceeds 25 MiB limit".into()));
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out)
     }
 
     /// Fetch a small image for the UI (avatars, icons). Never fails hard.
@@ -441,6 +516,19 @@ impl Rest {
         debug!(url, "fetching image");
         self.download(url).await
     }
+}
+
+fn encode_emoji(emoji: &str) -> String {
+    emoji
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b == b'_' || b == b'-' {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
 }
 
 impl Message {
@@ -469,4 +557,45 @@ pub(crate) fn super_properties() -> String {
         "client_event_source": null,
     });
     base64::engine::general_purpose::STANDARD.encode(props.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_bot_vs_user_scheme() {
+        let user = Rest::new("my-user-token").unwrap();
+        assert_eq!(user.scheme(), AuthScheme::User);
+        assert_eq!(user.token(), "my-user-token");
+
+        let bot = Rest::new("Bot my-bot-token").unwrap();
+        assert_eq!(bot.scheme(), AuthScheme::Bot);
+        assert_eq!(bot.token(), "my-bot-token");
+    }
+
+    #[test]
+    fn validates_allowed_cdn_urls() {
+        assert!(is_allowed_cdn_url(
+            "https://cdn.discordapp.com/avatars/1/abc.png?size=96"
+        ));
+        assert!(is_allowed_cdn_url(
+            "https://MEDIA.DISCORDAPP.NET/attachments/1/2/pic.png"
+        ));
+        assert!(!is_allowed_cdn_url(
+            "http://cdn.discordapp.com/avatars/1/abc.png"
+        ));
+        assert!(!is_allowed_cdn_url("https://evil.example.com/payload.png"));
+        assert!(!is_allowed_cdn_url(
+            "https://cdn.discordapp.com@evil.example.com/a.png"
+        ));
+    }
+
+    #[test]
+    fn collapses_snowflakes_in_route_key() {
+        assert_eq!(
+            RateLimiter::route_key(&Method::GET, "/channels/123456789/messages?limit=50"),
+            "GET /channels/:id/messages"
+        );
+    }
 }

@@ -1,4 +1,5 @@
-//! The main window: login, guild rail, channel list, conversation and voice bar.
+//! The main window: login, guild rail, channel list, conversation, voice bar,
+//! quick switcher (`Ctrl+K`), search (`Ctrl+F`), pinned messages, image lightbox, and file picker.
 
 use crate::bridge::{LoginChallenge, UiCommand, UiEvent};
 use crate::chat::{self, MessageListState};
@@ -7,13 +8,23 @@ use crate::theme::{self, Theme, ThemeManager};
 use crate::ui as discord;
 use crate::voicebar::VoiceBarState;
 use crate::widgets;
-use eframe::egui::{self, Color32, RichText, Stroke, Ui};
-use nexus_audio::{AudioEngine, EngineConfig};
-use nexus_core::models::{Channel, ConnectionStatus, Event, Guild, Message, User};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, FontId, Rect, RichText, Sense, Stroke, Ui, Vec2,
+};
+use nexus_audio::{AudioHandle, EngineConfig};
+use nexus_core::models::{
+    Channel, ConnectionStatus, Event, Guild, GuildMember, Message, UploadFile, User,
+};
 use nexus_core::Id;
 use std::collections::{HashMap, HashSet};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc::UnboundedSender;
+
+const MAX_CHANNEL_MESSAGES: usize = 500;
+const MAX_HISTORY_MESSAGES: usize = 1000;
+const MAX_TOTAL_MESSAGES: usize = 5000;
+const MAX_UPLOAD_BYTES: usize = 25 * 1024 * 1024;
 
 /// Which sign-in method the login card shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,10 +35,12 @@ pub enum LoginTab {
 }
 
 pub struct NexusApp {
-    cmd_tx: Sender<UiCommand>,
+    cmd_tx: UnboundedSender<UiCommand>,
     evt_rx: Receiver<UiEvent>,
 
     me: Option<User>,
+    my_status: String,
+    status_menu_open: bool,
     connection: ConnectionStatus,
     login_token: String,
     login_error: Option<String>,
@@ -43,20 +56,37 @@ pub struct NexusApp {
     channels: HashMap<Id, Vec<Channel>>,
     dms: Vec<Channel>,
     messages: HashMap<Id, Vec<Message>>,
+    guild_members: HashMap<Id, Vec<GuildMember>>,
+    presences: HashMap<Id, discord::Status>,
+    guild_voice_states: HashMap<Id, HashMap<Id, Id>>,
+    user_cache: HashMap<Id, User>,
+
     selected_guild: Option<Id>,
     selected_channel: Option<Id>,
     typing: HashMap<Id, Vec<(String, Instant)>>,
     reply_to: Option<Message>,
+    editing_message: Option<Message>,
+    pending_files: Vec<UploadFile>,
+    emoji_picker_open: bool,
+    reaction_picker_for: Option<Id>,
     composer: String,
     last_typing_sent: Instant,
 
+    search_query: String,
+    focus_search_now: bool,
+    pins_open: bool,
+    pins_cache: HashMap<Id, Vec<Message>>,
+    quick_switcher_open: bool,
+    quick_switcher_query: String,
+    preview_image: Option<String>,
+
     themes: ThemeManager,
     prefs: Prefs,
-    engine: AudioEngine,
+    audio: AudioHandle,
     settings: discord::settings::SettingsState,
     collapsed: HashSet<Id>,
     base_ppp: f32,
-    participants: Option<(Id, usize, Vec<discord::members::Member>)>,
+    participants: Option<(Id, usize, usize, usize, Vec<discord::members::Member>)>,
     unread: HashSet<Id>,
     last_input: Instant,
     list_state: MessageListState,
@@ -68,7 +98,6 @@ pub struct NexusApp {
 
     last_theme_scan: Instant,
     last_save: Instant,
-    last_audio_retry: Instant,
     toast: Option<(String, Instant)>,
     time: f64,
     logo_pulse: f32,
@@ -86,17 +115,25 @@ fn accent_button(ui: &mut Ui, theme: &Theme, label: &str, enabled: bool) -> egui
     ui.add_enabled(enabled, button)
 }
 
+fn parse_status(raw: &str) -> discord::Status {
+    match raw {
+        "online" => discord::Status::Online,
+        "idle" => discord::Status::Idle,
+        "dnd" => discord::Status::Dnd,
+        _ => discord::Status::Offline,
+    }
+}
+
 impl NexusApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
-        cmd_tx: Sender<UiCommand>,
+        cmd_tx: UnboundedSender<UiCommand>,
         evt_rx: Receiver<UiEvent>,
         mut prefs: Prefs,
     ) -> Self {
         discord::install_fonts(&cc.egui_ctx);
         let dir = theme::theme_dir();
         let mut themes = ThemeManager::new(dir);
-        // A `--theme name` selection from the CLI wins over the saved one.
         let wanted = std::env::var("NEXUS_THEME").unwrap_or_else(|_| prefs.theme.clone());
         themes.select_by_name(&wanted);
         prefs.theme = themes.active_theme().name.clone();
@@ -108,22 +145,17 @@ impl NexusApp {
         );
         themes.active_theme().apply(&cc.egui_ctx);
 
-        let mut config = EngineConfig {
+        let config = EngineConfig {
             input_device: prefs.input_device.clone(),
             output_device: prefs.output_device.clone(),
             dsp: prefs.dsp.clone(),
             volume: prefs.volume,
+            push_to_talk: prefs.push_to_talk,
             jitter_target: prefs.jitter_target,
             ..Default::default()
         };
-        config.dsp = prefs.dsp.clone();
-        let mut engine = AudioEngine::new(config);
-        if let Err(e) = engine.start() {
-            tracing::warn!(%e, "audio devices are not available yet");
-        }
+        let audio = AudioHandle::spawn(config);
 
-        // Dev hook: open the settings dialog straight away, e.g. while checking
-        // a page renders. `NEXUS_SETTINGS_TAB=0..15`.
         let mut settings_state = discord::settings::SettingsState::default();
         if let Ok(raw) = std::env::var("NEXUS_SETTINGS_TAB") {
             if let Ok(index) = raw.parse::<usize>() {
@@ -146,6 +178,8 @@ impl NexusApp {
             cmd_tx,
             evt_rx,
             me: None,
+            my_status: "online".into(),
+            status_menu_open: false,
             connection: ConnectionStatus::Connecting,
             login_token,
             login_error: None,
@@ -160,15 +194,30 @@ impl NexusApp {
             channels: HashMap::new(),
             dms: Vec::new(),
             messages: HashMap::new(),
+            guild_members: HashMap::new(),
+            presences: HashMap::new(),
+            guild_voice_states: HashMap::new(),
+            user_cache: HashMap::new(),
             selected_guild: None,
             selected_channel: None,
             typing: HashMap::new(),
             reply_to: None,
+            editing_message: None,
+            pending_files: Vec::new(),
+            emoji_picker_open: false,
+            reaction_picker_for: None,
             composer: String::new(),
             last_typing_sent: Instant::now() - Duration::from_secs(10),
+            search_query: String::new(),
+            focus_search_now: false,
+            pins_open: false,
+            pins_cache: HashMap::new(),
+            quick_switcher_open: false,
+            quick_switcher_query: String::new(),
+            preview_image: None,
             themes,
             prefs,
-            engine,
+            audio,
             settings: settings_state,
             collapsed: HashSet::new(),
             base_ppp: cc.egui_ctx.pixels_per_point(),
@@ -183,7 +232,6 @@ impl NexusApp {
             deafened: false,
             last_theme_scan: Instant::now(),
             last_save: Instant::now(),
-            last_audio_retry: Instant::now(),
             toast: None,
             time: 0.0,
             logo_pulse: 0.0,
@@ -194,12 +242,61 @@ impl NexusApp {
         self.toast = Some((message.into(), Instant::now()));
     }
 
+    fn cache_user(&mut self, user: &User) {
+        self.user_cache.insert(user.id, user.clone());
+    }
+
+    fn enforce_message_budget(&mut self, active_channel: Id) {
+        let total: usize = self.messages.values().map(|v| v.len()).sum();
+        if total <= MAX_TOTAL_MESSAGES {
+            return;
+        }
+        let current = self.selected_channel;
+        let mut keys: Vec<(Id, usize)> = self
+            .messages
+            .iter()
+            .filter(|(&id, _)| Some(id) != current && id != active_channel)
+            .map(|(&id, v)| (id, v.len()))
+            .collect();
+        keys.sort_by_key(|a| std::cmp::Reverse(a.1));
+        let mut remaining = total;
+        for (id, len) in keys {
+            if remaining <= MAX_TOTAL_MESSAGES {
+                break;
+            }
+            if len > 100 {
+                if let Some(list) = self.messages.get_mut(&id) {
+                    let drop_n = len - 100;
+                    list.drain(..drop_n);
+                    remaining -= drop_n;
+                }
+            }
+        }
+    }
+
+    fn update_channel_last_message(&mut self, channel_id: Id, msg_id: Id) {
+        for dm in &mut self.dms {
+            if dm.id == channel_id {
+                dm.last_message_id = Some(msg_id);
+            }
+        }
+        for list in self.channels.values_mut() {
+            for ch in list {
+                if ch.id == channel_id {
+                    ch.last_message_id = Some(msg_id);
+                }
+            }
+        }
+    }
+
     // ------------------------------------------------------------- events --
 
     fn poll_events(&mut self) {
         while let Ok(event) = self.evt_rx.try_recv() {
             match event {
                 UiEvent::LoggedIn { user, token } => {
+                    self.cache_user(&user);
+                    self.presences.insert(user.id, discord::Status::Online);
                     self.me = Some(user);
                     self.connection = ConnectionStatus::Ready;
                     self.logging_in = false;
@@ -222,8 +319,6 @@ impl NexusApp {
                 }
                 UiEvent::LoginFailed(reason) => {
                     self.logging_in = false;
-                    // A dead QR session must not leave a spinner or a stale code
-                    // on screen; the user has to request a fresh one.
                     if self.login_tab == LoginTab::Qr {
                         self.qr_url = None;
                         self.challenge = None;
@@ -232,12 +327,23 @@ impl NexusApp {
                 }
                 UiEvent::Guilds(guilds) => {
                     let first = guilds.first().map(|g| g.id);
+                    for g in &guilds {
+                        for m in &g.members {
+                            if let Some(u) = &m.user {
+                                self.cache_user(u);
+                            }
+                        }
+                        for p in &g.presences {
+                            self.presences.insert(p.user.id, parse_status(&p.status));
+                        }
+                    }
                     self.guilds = guilds;
                     if self.selected_guild.is_none() {
                         self.selected_guild = first;
                     }
                     if let Some(guild) = self.selected_guild {
                         let _ = self.cmd_tx.send(UiCommand::FetchChannels { guild });
+                        let _ = self.cmd_tx.send(UiCommand::FetchGuildMembers { guild });
                     }
                 }
                 UiEvent::GuildChannels { guild, channels } => {
@@ -255,34 +361,78 @@ impl NexusApp {
                         }
                     }
                 }
-                UiEvent::Dms(dms) => self.dms = dms,
+                UiEvent::Dms(dms) => {
+                    for dm in &dms {
+                        for u in &dm.recipients {
+                            self.cache_user(u);
+                        }
+                    }
+                    self.dms = dms;
+                }
                 UiEvent::Messages {
                     channel,
                     messages,
                     prepend,
                 } => {
+                    for m in &messages {
+                        self.cache_user(&m.author);
+                    }
                     let entry = self.messages.entry(channel).or_default();
                     if prepend {
-                        let existing: std::collections::HashSet<Id> =
-                            entry.iter().map(|m| m.id).collect();
+                        let existing: HashSet<Id> = entry.iter().map(|m| m.id).collect();
                         let mut older: Vec<Message> = messages
                             .into_iter()
                             .filter(|m| !existing.contains(&m.id))
                             .collect();
                         older.sort_by_key(|m| m.id.0);
                         older.extend(std::mem::take(entry));
+                        if older.len() > MAX_HISTORY_MESSAGES {
+                            let drop_n = older.len() - MAX_HISTORY_MESSAGES;
+                            older.drain(..drop_n);
+                        }
                         *entry = older;
                     } else {
                         let mut newest = messages;
                         newest.sort_by_key(|m| m.id.0);
+                        if newest.len() > MAX_CHANNEL_MESSAGES {
+                            let drop_n = newest.len() - MAX_CHANNEL_MESSAGES;
+                            newest.drain(..drop_n);
+                        }
                         *entry = newest;
                     }
+                    self.enforce_message_budget(channel);
+                }
+                UiEvent::PinnedMessages { channel, messages } => {
+                    for m in &messages {
+                        self.cache_user(&m.author);
+                    }
+                    self.pins_cache.insert(channel, messages);
+                }
+                UiEvent::GuildMembers { guild, members } => {
+                    for m in &members {
+                        if let Some(u) = &m.user {
+                            self.cache_user(u);
+                        }
+                    }
+                    self.guild_members.insert(guild, members);
                 }
                 UiEvent::MessageSent(message) => {
-                    self.messages
-                        .entry(message.channel_id)
-                        .or_default()
-                        .push(message);
+                    self.cache_user(&message.author);
+                    let ch = message.channel_id;
+                    let mid = message.id;
+                    let entry = self.messages.entry(ch).or_default();
+                    if !entry.iter().any(|m| m.id == mid) {
+                        entry.push(message);
+                        if entry.len() > MAX_CHANNEL_MESSAGES {
+                            let drop_n = entry.len() - MAX_CHANNEL_MESSAGES;
+                            entry.drain(..drop_n);
+                        }
+                    }
+                    self.update_channel_last_message(ch, mid);
+                    if self.selected_channel == Some(ch) {
+                        self.prefs.read_marks.insert(ch.0.to_string(), mid.0);
+                    }
+                    self.enforce_message_budget(ch);
                 }
                 UiEvent::Gateway(event) => self.handle_gateway(event),
                 UiEvent::VoiceReady(session) => {
@@ -303,10 +453,8 @@ impl NexusApp {
                             .map(|g| g.name.clone())
                             .unwrap_or_default();
                     }
-                    match self.engine.connect_voice(*session) {
-                        Ok(()) => self.toast("connected to voice"),
-                        Err(e) => self.toast(format!("voice transport failed: {e}")),
-                    }
+                    self.audio.connect_voice(*session);
+                    self.toast("Подключено к голосовому каналу");
                 }
                 UiEvent::VoiceFailed(reason) => {
                     self.voice_pending = None;
@@ -327,15 +475,41 @@ impl NexusApp {
         match event {
             Event::Status(status) => self.connection = status,
             Event::MessageCreate(message) => {
-                let entry = self.messages.entry(message.channel_id).or_default();
-                if !entry.iter().any(|m| m.id == message.id) {
+                self.cache_user(&message.author);
+                let ch = message.channel_id;
+                let mid = message.id;
+                let entry = self.messages.entry(ch).or_default();
+                if !entry.iter().any(|m| m.id == mid) {
                     entry.push(message);
+                    if entry.len() > MAX_CHANNEL_MESSAGES {
+                        let drop_n = entry.len() - MAX_CHANNEL_MESSAGES;
+                        entry.drain(..drop_n);
+                    }
                 }
+                self.update_channel_last_message(ch, mid);
+                if self.selected_channel == Some(ch) {
+                    self.prefs.read_marks.insert(ch.0.to_string(), mid.0);
+                }
+                self.enforce_message_budget(ch);
             }
-            Event::MessageUpdate(message) => {
-                if let Some(list) = self.messages.get_mut(&message.channel_id) {
-                    if let Some(slot) = list.iter_mut().find(|m| m.id == message.id) {
-                        *slot = message;
+            Event::MessageUpdate(partial) => {
+                if let Some(list) = self.messages.get_mut(&partial.channel_id) {
+                    if let Some(slot) = list.iter_mut().find(|m| m.id == partial.id) {
+                        if let Some(content) = partial.content {
+                            slot.content = content;
+                        }
+                        if let Some(edited) = partial.edited_timestamp {
+                            slot.edited_timestamp = Some(edited);
+                        }
+                        if let Some(embeds) = partial.embeds {
+                            slot.embeds = embeds;
+                        }
+                        if let Some(attachments) = partial.attachments {
+                            slot.attachments = attachments;
+                        }
+                        if let Some(pinned) = partial.pinned {
+                            slot.pinned = pinned;
+                        }
                     }
                 }
             }
@@ -344,16 +518,84 @@ impl NexusApp {
                     list.retain(|m| m.id != id);
                 }
             }
+            Event::MessageReactionAdd(ev) => {
+                let is_me = self
+                    .me
+                    .as_ref()
+                    .map(|u| u.id == ev.user_id)
+                    .unwrap_or(false);
+                if let Some(list) = self.messages.get_mut(&ev.channel_id) {
+                    if let Some(msg) = list.iter_mut().find(|m| m.id == ev.message_id) {
+                        let ev_name = ev.emoji.get("name").and_then(|v| v.as_str());
+                        let ev_id = ev.emoji.get("id").and_then(|v| v.as_str());
+                        if let Some(r) = msg.reactions.iter_mut().find(|r| {
+                            r.emoji.get("name").and_then(|v| v.as_str()) == ev_name
+                                && r.emoji.get("id").and_then(|v| v.as_str()) == ev_id
+                        }) {
+                            r.count += 1;
+                            if is_me {
+                                r.me = true;
+                            }
+                        } else {
+                            msg.reactions.push(nexus_core::models::Reaction {
+                                count: 1,
+                                me: is_me,
+                                emoji: ev.emoji,
+                            });
+                        }
+                    }
+                }
+            }
+            Event::MessageReactionRemove(ev) => {
+                let is_me = self
+                    .me
+                    .as_ref()
+                    .map(|u| u.id == ev.user_id)
+                    .unwrap_or(false);
+                if let Some(list) = self.messages.get_mut(&ev.channel_id) {
+                    if let Some(msg) = list.iter_mut().find(|m| m.id == ev.message_id) {
+                        let ev_name = ev.emoji.get("name").and_then(|v| v.as_str());
+                        let ev_id = ev.emoji.get("id").and_then(|v| v.as_str());
+                        msg.reactions.retain_mut(|r| {
+                            if r.emoji.get("name").and_then(|v| v.as_str()) == ev_name
+                                && r.emoji.get("id").and_then(|v| v.as_str()) == ev_id
+                            {
+                                r.count = r.count.saturating_sub(1);
+                                if is_me {
+                                    r.me = false;
+                                }
+                                r.count > 0
+                            } else {
+                                true
+                            }
+                        });
+                    }
+                }
+            }
+            Event::PresenceUpdate(p) => {
+                self.presences.insert(p.user.id, parse_status(&p.status));
+            }
+            Event::VoiceStateUpdate(state) => {
+                if let Some(guild_id) = state.guild_id {
+                    let map = self.guild_voice_states.entry(guild_id).or_default();
+                    match state.channel_id {
+                        Some(ch) => {
+                            map.insert(state.user_id, ch);
+                        }
+                        None => {
+                            map.remove(&state.user_id);
+                        }
+                    }
+                }
+            }
             Event::TypingStart(typing) => {
                 if typing.user_id == self.me.as_ref().map(|u| u.id).unwrap_or_default() {
                     return;
                 }
                 let name = self
-                    .messages
-                    .values()
-                    .flatten()
-                    .find(|m| m.author.id == typing.user_id)
-                    .map(|m| m.author.display_name().to_string())
+                    .user_cache
+                    .get(&typing.user_id)
+                    .map(|u| u.display_name().to_string())
                     .unwrap_or_else(|| "someone".into());
                 let list = self.typing.entry(typing.channel_id).or_default();
                 list.retain(|(_, when)| when.elapsed() < Duration::from_secs(8));
@@ -367,6 +609,25 @@ impl NexusApp {
                 }
                 let id = guild.id;
                 let channels = guild.channels.clone();
+                if !guild.members.is_empty() {
+                    for m in &guild.members {
+                        if let Some(u) = &m.user {
+                            self.cache_user(u);
+                        }
+                    }
+                    self.guild_members.insert(id, guild.members.clone());
+                }
+                for p in &guild.presences {
+                    self.presences.insert(p.user.id, parse_status(&p.status));
+                }
+                if !guild.voice_states.is_empty() {
+                    let map = self.guild_voice_states.entry(id).or_default();
+                    for vs in &guild.voice_states {
+                        if let Some(ch) = vs.channel_id {
+                            map.insert(vs.user_id, ch);
+                        }
+                    }
+                }
                 if let Some(existing) = self.guilds.iter_mut().find(|g| g.id == id) {
                     *existing = guild;
                 } else {
@@ -381,6 +642,8 @@ impl NexusApp {
             Event::GuildDelete(id) => {
                 self.guilds.retain(|g| g.id != id);
                 self.channels.remove(&id);
+                self.guild_members.remove(&id);
+                self.guild_voice_states.remove(&id);
                 if self.selected_guild == Some(id) {
                     self.selected_guild = self.guilds.first().map(|g| g.id);
                 }
@@ -392,8 +655,14 @@ impl NexusApp {
                         Some(slot) => *slot = channel,
                         None => list.push(channel),
                     }
-                } else if !self.dms.iter().any(|c| c.id == channel.id) {
-                    self.dms.push(channel);
+                } else {
+                    for u in &channel.recipients {
+                        self.cache_user(u);
+                    }
+                    match self.dms.iter_mut().find(|c| c.id == channel.id) {
+                        Some(slot) => *slot = channel,
+                        None => self.dms.push(channel),
+                    }
                 }
             }
             Event::ChannelDelete(id) => {
@@ -405,8 +674,13 @@ impl NexusApp {
                     self.selected_channel = None;
                 }
             }
-            Event::Ready(ready) if self.me.is_none() => {
-                self.me = Some(ready.user);
+            Event::Ready(ready) => {
+                self.cache_user(&ready.user);
+                self.presences
+                    .insert(ready.user.id, discord::Status::Online);
+                if self.me.is_none() {
+                    self.me = Some(ready.user);
+                }
             }
             _ => {}
         }
@@ -415,6 +689,10 @@ impl NexusApp {
     fn select_channel(&mut self, channel: Id) {
         self.selected_channel = Some(channel);
         self.reply_to = None;
+        self.editing_message = None;
+        self.pins_open = false;
+        self.search_query.clear();
+        self.reaction_picker_for = None;
         self.mark_read(channel);
         if self
             .messages
@@ -478,17 +756,75 @@ impl NexusApp {
             return;
         };
         let content = self.composer.trim().to_string();
-        if content.is_empty() {
+        if let Some(editing) = self.editing_message.take() {
+            if !content.is_empty() && content != editing.content {
+                let _ = self.cmd_tx.send(UiCommand::EditMessage {
+                    channel,
+                    message: editing.id,
+                    content,
+                });
+            }
+            self.composer.clear();
+            return;
+        }
+        if content.is_empty() && self.pending_files.is_empty() {
             return;
         }
         let reply = self.reply_to.as_ref().map(|m| m.id);
+        let files = std::mem::take(&mut self.pending_files);
         let _ = self.cmd_tx.send(UiCommand::SendMessage {
             channel,
             content,
             reply,
+            files,
         });
         self.composer.clear();
         self.reply_to = None;
+        self.emoji_picker_open = false;
+    }
+
+    fn attach_paths(&mut self, paths: Vec<std::path::PathBuf>) {
+        for path in paths {
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            match std::fs::metadata(&path) {
+                Ok(meta) if meta.len() > MAX_UPLOAD_BYTES as u64 => {
+                    self.toast(format!("Файл {name} превышает лимит 25 МиБ"));
+                    continue;
+                }
+                Err(e) => {
+                    self.toast(format!("Не удалось открыть {name}: {e}"));
+                    continue;
+                }
+                _ => {}
+            }
+            match std::fs::read(&path) {
+                Ok(bytes) => {
+                    let ext = path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let content_type = match ext.as_str() {
+                        "png" => "image/png",
+                        "jpg" | "jpeg" => "image/jpeg",
+                        "gif" => "image/gif",
+                        "webp" => "image/webp",
+                        "txt" | "log" | "rs" | "toml" | "json" | "md" => "text/plain",
+                        "pdf" => "application/pdf",
+                        _ => "application/octet-stream",
+                    }
+                    .to_string();
+                    self.pending_files.push(UploadFile {
+                        filename: name.to_string(),
+                        bytes,
+                        content_type,
+                    });
+                }
+                Err(e) => self.toast(format!("Ошибка чтения {name}: {e}")),
+            }
+        }
     }
 
     fn current_channels(&self) -> Vec<Channel> {
@@ -509,19 +845,18 @@ impl NexusApp {
     // ------------------------------------------------------------- frames --
 
     fn tick_background(&mut self, ctx: &egui::Context) {
-        // The DSP chain only runs while it is actually needed.
-        let meter = self.voice.connected
-            || self.engine.in_voice()
-            || (self.settings.open
-                && matches!(
-                    self.settings.tab,
-                    discord::settings::Tab::Voice | discord::settings::Tab::ClientAudio
-                ));
-        if meter {
-            self.engine.tick();
-        } else {
-            self.engine.drain_idle();
+        let monitor = self.settings.open
+            && matches!(
+                self.settings.tab,
+                discord::settings::Tab::Voice | discord::settings::Tab::ClientAudio
+            );
+        self.audio.set_monitor(monitor);
+
+        if self.prefs.push_to_talk && self.voice.connected && !ctx.egui_wants_keyboard_input() {
+            let space_down = ctx.input(|i| i.key_down(egui::Key::Space));
+            self.audio.set_ptt(true, space_down);
         }
+
         if self.last_theme_scan.elapsed() > Duration::from_secs(2) {
             self.last_theme_scan = Instant::now();
             let active = self.themes.active_theme().name.clone();
@@ -537,18 +872,12 @@ impl NexusApp {
                 self.toast = None;
             }
         }
-        // Devices can appear later (headset plugged in); keep trying.
-        if !self.engine.is_running() && self.last_audio_retry.elapsed() > Duration::from_secs(5) {
-            self.last_audio_retry = Instant::now();
-            if let Err(e) = self.engine.start() {
-                tracing::debug!(%e, "audio devices still unavailable");
-            }
-        }
-        // Expire stale typing indicators.
-        for list in self.typing.values_mut() {
+        self.typing.retain(|_, list| {
             list.retain(|(_, when)| when.elapsed() < Duration::from_secs(8));
-        }
+            !list.is_empty()
+        });
     }
+
     fn login_screen(&mut self, ui: &mut Ui, theme: &Theme) {
         let mut action: Option<UiCommand> = None;
         ui.vertical_centered(|ui| {
@@ -583,7 +912,6 @@ impl NexusApp {
             );
             ui.add_space(18.0);
 
-            // ---- sign-in method ----
             ui.horizontal(|ui| {
                 let radius = egui::CornerRadius::same(theme.metrics.radius_small as u8);
                 for (tab, label) in [
@@ -772,7 +1100,6 @@ impl NexusApp {
                         }
                     }
 
-                    // ---- second factor ----
                     if let Some(LoginChallenge::Mfa { methods }) = self.challenge.clone() {
                         ui.add_space(10.0);
                         ui.separator();
@@ -800,7 +1127,6 @@ impl NexusApp {
                         });
                     }
 
-                    // ---- captcha wall ----
                     if let Some(LoginChallenge::Captcha { service, message }) =
                         self.challenge.clone()
                     {
@@ -856,7 +1182,7 @@ impl NexusApp {
                             ui.spinner();
                             ui.label(
                                 RichText::new(
-                                    "waiting for a session... sign in in the browser window,                                      the token is picked up automatically",
+                                    "waiting for a session... sign in in the browser window, the token is picked up automatically",
                                 )
                                 .size(small)
                                 .color(dim),
@@ -902,6 +1228,316 @@ impl NexusApp {
             let _ = self.cmd_tx.send(command);
         }
     }
+
+    fn build_participants(&mut self, theme: &Theme) -> Vec<discord::members::Member> {
+        let guild_members = self
+            .selected_guild
+            .and_then(|g| self.guild_members.get(&g))
+            .map(|v| v.len())
+            .unwrap_or(0);
+        let msg_count = self
+            .selected_channel
+            .and_then(|c| self.messages.get(&c))
+            .map(|v| v.len())
+            .unwrap_or(0);
+        let presence_count = self.presences.len();
+
+        if let (Some(ch), Some((cached_ch, cached_msgs, cached_gm, cached_pr, list))) =
+            (self.selected_channel, &self.participants)
+        {
+            if *cached_ch == ch
+                && *cached_msgs == msg_count
+                && *cached_gm == guild_members
+                && *cached_pr == presence_count
+            {
+                return list.clone();
+            }
+        }
+
+        let mut list: Vec<discord::members::Member> = Vec::new();
+        let mut seen: HashSet<Id> = HashSet::new();
+        let my_id = self.me.as_ref().map(|u| u.id);
+
+        if let Some(guild) = self.selected_guild {
+            if let Some(members) = self.guild_members.get(&guild) {
+                for gm in members {
+                    let Some(user) = &gm.user else { continue };
+                    if seen.insert(user.id) {
+                        let name = gm
+                            .nick
+                            .as_deref()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| user.display_name())
+                            .to_string();
+                        let status = self
+                            .presences
+                            .get(&user.id)
+                            .copied()
+                            .unwrap_or(discord::Status::Offline);
+                        list.push(discord::members::Member {
+                            name,
+                            color: chat::user_color(theme, user),
+                            avatar: user.avatar_url(96),
+                            status,
+                            bot: user.bot,
+                            is_me: my_id == Some(user.id),
+                        });
+                    }
+                    if list.len() >= 150 {
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(messages) = self.selected_channel.and_then(|id| self.messages.get(&id)) {
+            for message in messages.iter().rev() {
+                if seen.insert(message.author.id) {
+                    let status = self
+                        .presences
+                        .get(&message.author.id)
+                        .copied()
+                        .unwrap_or(discord::Status::Online);
+                    list.push(discord::members::Member {
+                        name: message.author.display_name().to_string(),
+                        color: chat::user_color(theme, &message.author),
+                        avatar: message.author.avatar_url(96),
+                        status,
+                        bot: message.author.bot,
+                        is_me: my_id == Some(message.author.id),
+                    });
+                }
+                if list.len() >= 150 {
+                    break;
+                }
+            }
+        }
+        if let Some(me) = &self.me {
+            if seen.insert(me.id) {
+                list.push(discord::members::Member {
+                    name: me.display_name().to_string(),
+                    color: chat::user_color(theme, me),
+                    avatar: me.avatar_url(96),
+                    status: parse_status(&self.my_status),
+                    bot: me.bot,
+                    is_me: true,
+                });
+            }
+        }
+
+        if let Some(ch) = self.selected_channel {
+            self.participants = Some((ch, msg_count, guild_members, presence_count, list.clone()));
+        }
+        list
+    }
+
+    fn draw_quick_switcher(&mut self, ctx: &egui::Context, theme: &Theme) {
+        if !self.quick_switcher_open {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.quick_switcher_open = false;
+            return;
+        }
+        egui::Area::new(egui::Id::unique("nexus-quick-switcher"))
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, 96.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(theme.floating())
+                    .stroke(Stroke::new(1.0, theme.palette.border.0))
+                    .corner_radius(theme.radius(theme.metrics.radius_modal))
+                    .inner_margin(egui::Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_width(480.0);
+                        ui.label(
+                            RichText::new("Быстрый переход к каналу")
+                                .font(discord::bold(14.0))
+                                .color(theme.text_strong()),
+                        );
+                        ui.add_space(6.0);
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.quick_switcher_query)
+                                .hint_text("Введите название канала, сервера или ЛС...")
+                                .desired_width(f32::INFINITY),
+                        );
+                        resp.request_focus();
+                        ui.add_space(8.0);
+
+                        let q = self.quick_switcher_query.trim().to_lowercase();
+                        let mut matches: Vec<(Option<Id>, Id, String)> = Vec::new();
+                        for dm in &self.dms {
+                            let label = format!("@ {}", dm.label());
+                            if q.is_empty() || label.to_lowercase().contains(&q) {
+                                matches.push((None, dm.id, label));
+                            }
+                        }
+                        for g in &self.guilds {
+                            if let Some(chs) = self.channels.get(&g.id) {
+                                for c in chs {
+                                    if c.kind().is_text_like() {
+                                        let label = format!("# {} · {}", c.label(), g.name);
+                                        if q.is_empty() || label.to_lowercase().contains(&q) {
+                                            matches.push((Some(g.id), c.id, label));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        matches.truncate(12);
+
+                        let enter_pick =
+                            ui.input(|i| i.key_pressed(egui::Key::Enter)) && !matches.is_empty();
+                        let mut chosen: Option<(Option<Id>, Id)> = if enter_pick {
+                            Some((matches[0].0, matches[0].1))
+                        } else {
+                            None
+                        };
+
+                        for (guild_opt, chan_id, label) in matches {
+                            if ui
+                                .selectable_label(false, RichText::new(&label).size(13.5))
+                                .clicked()
+                            {
+                                chosen = Some((guild_opt, chan_id));
+                            }
+                        }
+
+                        if let Some((guild_opt, chan_id)) = chosen {
+                            self.selected_guild = guild_opt;
+                            if let Some(gid) = guild_opt {
+                                let _ = self
+                                    .cmd_tx
+                                    .send(UiCommand::FetchGuildMembers { guild: gid });
+                            }
+                            self.select_channel(chan_id);
+                            self.quick_switcher_open = false;
+                            self.quick_switcher_query.clear();
+                        }
+                    });
+            });
+    }
+
+    fn draw_pins_modal(&mut self, ctx: &egui::Context, theme: &Theme, channel_id: Id) {
+        if !self.pins_open {
+            return;
+        }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.pins_open = false;
+            return;
+        }
+        egui::Area::new(egui::Id::unique("nexus-pins-modal"))
+            .anchor(Align2::RIGHT_TOP, Vec2::new(-24.0, 84.0))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(theme.floating())
+                    .stroke(Stroke::new(1.0, theme.palette.border.0))
+                    .corner_radius(theme.radius(8.0))
+                    .inner_margin(egui::Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(380.0);
+                        ui.set_max_height(440.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Закреплённые сообщения")
+                                    .font(discord::bold(14.0))
+                                    .color(theme.text_strong()),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.button("✕").clicked() {
+                                        self.pins_open = false;
+                                    }
+                                },
+                            );
+                        });
+                        ui.separator();
+                        egui::ScrollArea::vertical()
+                            .id_salt("nexus-pins-scroll")
+                            .max_height(380.0)
+                            .show(ui, |ui| match self.pins_cache.get(&channel_id) {
+                                None => {
+                                    ui.spinner();
+                                }
+                                Some(list) if list.is_empty() => {
+                                    ui.label(
+                                        RichText::new("В этом канале нет закреплённых сообщений")
+                                            .size(13.0)
+                                            .color(theme.palette.text_muted.0),
+                                    );
+                                }
+                                Some(list) => {
+                                    for msg in list {
+                                        egui::Frame::NONE
+                                            .fill(theme.palette.bg_panel.0)
+                                            .corner_radius(theme.radius(6.0))
+                                            .inner_margin(egui::Margin::same(8))
+                                            .show(ui, |ui| {
+                                                ui.label(
+                                                    RichText::new(msg.author.display_name())
+                                                        .font(discord::bold(13.0))
+                                                        .color(theme.text_strong()),
+                                                );
+                                                ui.label(
+                                                    RichText::new(&msg.content)
+                                                        .size(13.0)
+                                                        .color(theme.palette.text_muted.0),
+                                                );
+                                            });
+                                        ui.add_space(6.0);
+                                    }
+                                }
+                            });
+                    });
+            });
+    }
+
+    fn draw_image_lightbox(&mut self, ctx: &egui::Context, theme: &Theme) {
+        let Some(url) = self.preview_image.clone() else {
+            return;
+        };
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.preview_image = None;
+            return;
+        }
+        let screen = ctx.content_rect();
+        egui::Area::new(egui::Id::unique("nexus-image-lightbox"))
+            .fixed_pos(screen.min)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let (bg, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(bg, CornerRadius::ZERO, Color32::from_black_alpha(200));
+                if let Some((tex, nat_size)) = discord::images::texture_with_size(ctx, &url) {
+                    let max_size = screen.size() * 0.85;
+                    let scale = (max_size.x / nat_size.x.max(1.0))
+                        .min(max_size.y / nat_size.y.max(1.0))
+                        .min(1.5);
+                    let draw_size = nat_size * scale;
+                    let img_rect = Rect::from_center_size(screen.center(), draw_size);
+                    ui.put(
+                        img_rect,
+                        egui::Image::new(&tex)
+                            .corner_radius(theme.radius(6.0))
+                            .fit_to_exact_size(draw_size),
+                    );
+                } else {
+                    ui.painter().text(
+                        screen.center(),
+                        Align2::CENTER_CENTER,
+                        "Загрузка...",
+                        FontId::proportional(16.0),
+                        Color32::WHITE,
+                    );
+                }
+                if resp.clicked() {
+                    self.preview_image = None;
+                }
+            });
+    }
+
     fn draw(&mut self, ui: &mut Ui) {
         self.time += ui.input(|i| i.stable_dt) as f64;
         self.logo_pulse = (self.time as f32 * 1.6).sin() * 0.5 + 0.5;
@@ -925,27 +1561,60 @@ impl NexusApp {
         let m = theme.metrics.clone();
         let mut toggle_members = false;
 
-        let (open_settings_key, mute_key, deafen_key) = ui.input(|i| {
+        let (open_settings_key, mute_key, deafen_key, search_key, quick_key) = ui.input(|i| {
             (
                 i.modifiers.command && i.key_pressed(egui::Key::Comma),
                 i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::M),
                 i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::D),
+                i.modifiers.command && i.key_pressed(egui::Key::F),
+                i.modifiers.command && i.key_pressed(egui::Key::K),
             )
         });
         if open_settings_key {
             self.settings.open = true;
         }
+        if search_key {
+            self.focus_search_now = true;
+        }
+        if quick_key {
+            self.quick_switcher_open = !self.quick_switcher_open;
+            self.quick_switcher_query.clear();
+        }
         if mute_key {
             self.muted = !self.muted;
-            self.engine.set_muted(self.muted);
+            self.audio.set_muted(self.muted);
+            if let Some(guild) = self.voice.guild {
+                let _ = self.cmd_tx.send(UiCommand::SetSelfMute {
+                    guild,
+                    mute: self.muted,
+                    deaf: self.deafened,
+                });
+            }
         }
         if deafen_key {
             self.deafened = !self.deafened;
-            self.engine.set_deafened(self.deafened);
+            self.audio.set_deafened(self.deafened);
+            if let Some(guild) = self.voice.guild {
+                let _ = self.cmd_tx.send(UiCommand::SetSelfMute {
+                    guild,
+                    mute: self.muted,
+                    deaf: self.deafened,
+                });
+            }
+        }
+
+        let dropped: Vec<std::path::PathBuf> = ui.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .map(|f| f.path().to_path_buf())
+                .collect()
+        });
+        if !dropped.is_empty() {
+            self.attach_paths(dropped);
         }
 
         let channels = self.current_channels();
-        // Open the first text channel like Discord does instead of an empty pane.
         if self.selected_channel.is_none() {
             if let Some(first) = channels
                 .iter()
@@ -960,62 +1629,13 @@ impl NexusApp {
             .and_then(|id| self.guilds.iter().find(|g| g.id == id))
             .cloned();
 
-        // Member list: everyone who wrote in the open channel. Rebuilt only when
-        // the channel or its message count changes.
-        let member_key = self.selected_channel.map(|channel| {
-            (
-                channel,
-                self.messages
-                    .get(&channel)
-                    .map(|list| list.len())
-                    .unwrap_or(0),
-            )
-        });
-        let participants = match (member_key, &self.participants) {
-            (Some((channel, count)), Some((cached_channel, cached_count, list)))
-                if *cached_channel == channel && *cached_count == count =>
-            {
-                list.clone()
-            }
-            _ => {
-                let mut list: Vec<discord::members::Member> = Vec::new();
-                let mut seen: HashSet<Id> = HashSet::new();
-                if let Some(messages) = self.selected_channel.and_then(|id| self.messages.get(&id))
-                {
-                    for message in messages.iter().rev() {
-                        if seen.insert(message.author.id) {
-                            list.push(discord::members::Member {
-                                name: message.author.display_name().to_string(),
-                                color: chat::user_color(&theme, &message.author),
-                                avatar: message.author.avatar_url(96),
-                                status: discord::Status::Online,
-                                bot: message.author.bot,
-                                is_me: self.me.as_ref().map(|u| u.id) == Some(message.author.id),
-                            });
-                        }
-                        if list.len() >= 48 {
-                            break;
-                        }
-                    }
-                }
-                if let Some(me) = &self.me {
-                    if seen.insert(me.id) {
-                        list.push(discord::members::Member {
-                            name: me.display_name().to_string(),
-                            color: chat::user_color(&theme, me),
-                            avatar: me.avatar_url(96),
-                            status: discord::Status::Online,
-                            bot: me.bot,
-                            is_me: true,
-                        });
-                    }
-                }
-                if let Some((channel, count)) = member_key {
-                    self.participants = Some((channel, count, list.clone()));
-                }
-                list
-            }
-        };
+        let participants = self.build_participants(&theme);
+
+        // Channel ID -> name map for resolving <#id> mentions.
+        let mut channel_names: HashMap<Id, String> = HashMap::new();
+        for c in &channels {
+            channel_names.insert(c.id, c.label());
+        }
 
         // Unread markers for the rail.
         let mut rail_unread: HashMap<Id, u32> = HashMap::new();
@@ -1028,15 +1648,42 @@ impl NexusApp {
             }
         }
 
-        let mut voice_users: HashMap<Id, Vec<(String, discord::Status)>> = HashMap::new();
+        // Build voice channel participants from gateway voice states.
+        let mut voice_users: HashMap<Id, Vec<(String, Option<String>, discord::Status)>> =
+            HashMap::new();
+        if let Some(gid) = self.selected_guild {
+            if let Some(vs_map) = self.guild_voice_states.get(&gid) {
+                for (uid, ch_id) in vs_map {
+                    if let Some(u) = self.user_cache.get(uid) {
+                        let st = self
+                            .presences
+                            .get(uid)
+                            .copied()
+                            .unwrap_or(discord::Status::Online);
+                        voice_users.entry(*ch_id).or_default().push((
+                            u.display_name().to_string(),
+                            u.avatar_url(64),
+                            st,
+                        ));
+                    }
+                }
+            }
+        }
         if self.voice.connected {
             if let Some(channel) = self.voice.channel {
-                let name = self
+                let me_name = self
                     .me
                     .as_ref()
                     .map(|u| u.display_name().to_string())
                     .unwrap_or_default();
-                voice_users.insert(channel, vec![(name, discord::Status::Online)]);
+                let list = voice_users.entry(channel).or_default();
+                if !list.iter().any(|(n, _, _)| n == &me_name) {
+                    list.push((
+                        me_name,
+                        self.me.as_ref().and_then(|u| u.avatar_url(64)),
+                        discord::Status::Online,
+                    ));
+                }
             }
         }
 
@@ -1055,6 +1702,7 @@ impl NexusApp {
                         self.selected_guild,
                         &rail_unread,
                         &mentions,
+                        ui_prefs.rail_glow,
                     );
                     if let Some(target) = action.select {
                         match target {
@@ -1078,6 +1726,9 @@ impl NexusApp {
                                 let _ = self
                                     .cmd_tx
                                     .send(UiCommand::FetchChannels { guild: guild_id });
+                                let _ = self
+                                    .cmd_tx
+                                    .send(UiCommand::FetchGuildMembers { guild: guild_id });
                             }
                         }
                     }
@@ -1124,6 +1775,7 @@ impl NexusApp {
                     &self.collapsed,
                     &self.unread,
                     self.me.as_ref(),
+                    &self.presences,
                     if self.voice.connected {
                         self.voice.channel
                     } else {
@@ -1131,13 +1783,6 @@ impl NexusApp {
                     },
                     &voice_users,
                 );
-                if top_ui.min_rect().right() > full.right() + 1.0 {
-                    tracing::warn!(
-                        used = top_ui.min_rect().right(),
-                        limit = full.right(),
-                        "sidebar overflows"
-                    );
-                }
                 if let Some(id) = action.toggle_category {
                     if self.collapsed.contains(&id) {
                         self.collapsed.remove(&id);
@@ -1195,7 +1840,7 @@ impl NexusApp {
                                 let _ = self.cmd_tx.send(UiCommand::LeaveVoice { guild: guild_id });
                             }
                             self.voice.connected = false;
-                            self.engine.disconnect_voice();
+                            self.audio.disconnect_voice();
                         }
                     }
                     if ui_prefs.show_user_panel {
@@ -1205,17 +1850,43 @@ impl NexusApp {
                             self.me.as_ref(),
                             self.muted,
                             self.deafened,
+                            &self.my_status,
+                            &mut self.status_menu_open,
                         );
                         if action.open_settings {
                             self.settings.open = true;
                         }
                         if action.toggle_mute {
                             self.muted = !self.muted;
-                            self.engine.set_muted(self.muted);
+                            self.audio.set_muted(self.muted);
+                            if let Some(guild) = self.voice.guild {
+                                let _ = self.cmd_tx.send(UiCommand::SetSelfMute {
+                                    guild,
+                                    mute: self.muted,
+                                    deaf: self.deafened,
+                                });
+                            }
                         }
                         if action.toggle_deafen {
                             self.deafened = !self.deafened;
-                            self.engine.set_deafened(self.deafened);
+                            self.audio.set_deafened(self.deafened);
+                            if let Some(guild) = self.voice.guild {
+                                let _ = self.cmd_tx.send(UiCommand::SetSelfMute {
+                                    guild,
+                                    mute: self.muted,
+                                    deaf: self.deafened,
+                                });
+                            }
+                        }
+                        if let Some(status) = action.set_status {
+                            self.my_status = status.clone();
+                            if let Some(me) = &self.me {
+                                self.presences.insert(me.id, parse_status(&status));
+                            }
+                            let _ = self.cmd_tx.send(UiCommand::SetStatus {
+                                status,
+                                activity: None,
+                            });
                         }
                     }
                 }
@@ -1231,7 +1902,12 @@ impl NexusApp {
                     if participants.is_empty() {
                         discord::members::empty_members(ui, &theme);
                     } else {
-                        discord::members::members(ui, &theme, &participants);
+                        discord::members::members(
+                            ui,
+                            &theme,
+                            &participants,
+                            ui_prefs.show_member_groups,
+                        );
                     }
                 });
         }
@@ -1265,13 +1941,19 @@ impl NexusApp {
                 };
 
                 let member_count = participants.len() as u32;
-                // Manual split: header on top, composer at the bottom, messages
-                // in between. Nested panels inside the central area are fragile.
                 let full = ui.available_rect_before_wrap();
                 let header_h = m.header_height.min(full.height() * 0.4);
                 let header_rect =
                     egui::Rect::from_min_size(full.min, egui::vec2(full.width(), header_h));
-                let composer_h = if self.reply_to.is_some() { 82.0 } else { 62.0 };
+
+                let lines = self.composer.lines().count().clamp(1, 5);
+                let mut composer_h = 58.0 + (lines - 1) as f32 * 18.0;
+                if self.reply_to.is_some() || self.editing_message.is_some() {
+                    composer_h += 22.0;
+                }
+                if !self.pending_files.is_empty() {
+                    composer_h += 28.0;
+                }
                 let composer_rect = egui::Rect::from_min_max(
                     egui::pos2(full.min.x, full.max.y - composer_h),
                     full.max,
@@ -1283,6 +1965,15 @@ impl NexusApp {
 
                 let channel_label = channel.label();
                 let channel_id = channel.id;
+                let is_dm = matches!(
+                    channel.kind(),
+                    nexus_core::models::ChannelKind::Dm | nexus_core::models::ChannelKind::Group
+                );
+                let placeholder = if is_dm {
+                    format!("Написать @{channel_label}")
+                } else {
+                    format!("Написать в #{channel_label}")
+                };
 
                 {
                     let mut header_ui = ui.new_child(
@@ -1290,18 +1981,31 @@ impl NexusApp {
                             .max_rect(header_rect)
                             .layout(egui::Layout::top_down(egui::Align::Min)),
                     );
+                    let focus_now = std::mem::take(&mut self.focus_search_now);
                     let header = discord::chat::channel_header(
                         &mut header_ui,
                         &theme,
                         &channel,
                         member_count,
                         self.show_members,
+                        ui_prefs.show_topic,
+                        ui_prefs.show_wordmark,
+                        &mut self.search_query,
+                        focus_now,
                     );
                     if header.toggle_members {
                         toggle_members = true;
                     }
-                    if header.focus_search {
-                        self.toast("Поиск по сообщениям появится позже");
+                    if header.toggle_pins {
+                        self.pins_open = !self.pins_open;
+                        if self.pins_open {
+                            let _ = self.cmd_tx.send(UiCommand::FetchPins {
+                                channel: channel_id,
+                            });
+                        }
+                    }
+                    if header.clear_search {
+                        self.search_query.clear();
                     }
                 }
 
@@ -1320,13 +2024,17 @@ impl NexusApp {
                                 ui,
                                 &theme,
                                 &mut self.composer,
-                                &format!("#{channel_label}"),
+                                &placeholder,
                                 self.reply_to.as_ref(),
+                                self.editing_message.as_ref(),
+                                &self.pending_files,
+                                &mut self.emoji_picker_open,
                             );
                             if action.send {
                                 self.send_message();
                             }
                             if action.typing
+                                && ui_prefs.show_typing
                                 && self.last_typing_sent.elapsed() > Duration::from_secs(4)
                             {
                                 self.last_typing_sent = Instant::now();
@@ -1336,6 +2044,21 @@ impl NexusApp {
                             }
                             if action.cancel_reply {
                                 self.reply_to = None;
+                            }
+                            if action.cancel_edit {
+                                self.editing_message = None;
+                                self.composer.clear();
+                            }
+                            if let Some(idx) = action.remove_file {
+                                if idx < self.pending_files.len() {
+                                    self.pending_files.remove(idx);
+                                }
+                            }
+                            if action.attach_files {
+                                let picked = pick_files_dialog();
+                                if !picked.is_empty() {
+                                    self.attach_paths(picked);
+                                }
                             }
                         });
                     });
@@ -1353,43 +2076,91 @@ impl NexusApp {
                 self.list_state.scroll_to_bottom = false;
                 let typing = self.typing.get(&channel_id).cloned().unwrap_or_default();
 
-                let (reply, load_more) = {
+                let q = self.search_query.trim().to_lowercase();
+                let is_filtered = !q.is_empty();
+                let empty: Vec<Message> = Vec::new();
+                let all = self.messages.get(&channel_id).unwrap_or(&empty);
+                let filtered: Vec<Message> = if is_filtered {
+                    all.iter()
+                        .filter(|m| {
+                            m.content.to_lowercase().contains(&q)
+                                || m.author.display_name().to_lowercase().contains(&q)
+                        })
+                        .cloned()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let slice: &[Message] = if is_filtered {
+                    &filtered
+                } else {
+                    let start = all.len().saturating_sub(200);
+                    &all[start..]
+                };
+
+                let msg_action = {
                     let mut body_ui = ui.new_child(
                         egui::UiBuilder::new()
                             .max_rect(body_rect)
                             .layout(egui::Layout::top_down(egui::Align::Min)),
                     );
                     body_ui.set_clip_rect(body_rect);
-                    let empty: Vec<Message> = Vec::new();
-                    let all = self.messages.get(&channel_id).unwrap_or(&empty);
-                    // Long histories are laid out entirely by egui, so only the
-                    // newest page is drawn; older pages come back with "Загрузить ещё".
-                    let start = all.len().saturating_sub(200);
-                    let messages = &all[start..];
-                    let action = discord::chat::messages(
+                    if is_filtered {
+                        body_ui.horizontal(|ui| {
+                            ui.add_space(m.padding_chat);
+                            ui.label(
+                                RichText::new(format!("Найдено сообщений: {}", slice.len()))
+                                    .size(12.0)
+                                    .color(theme.palette.accent.0),
+                            );
+                        });
+                    }
+                    discord::chat::messages(
                         &mut body_ui,
                         &theme,
                         self.me.as_ref(),
-                        messages,
+                        slice,
+                        &channel_names,
                         &typing,
+                        &mut self.reaction_picker_for,
                         grow,
-                        self.prefs.ui.show_avatars,
-                        self.prefs.ui.show_timestamps,
-                        self.prefs.ui.show_hover_toolbar,
-                    );
-                    if body_ui.min_rect().right() > body_rect.right() + 1.0 {
-                        tracing::warn!(
-                            used = body_ui.min_rect().right(),
-                            limit = body_rect.right(),
-                            "chat content overflows the message column"
-                        );
-                    }
-                    (action.reply, action.load_more)
+                        ui_prefs.show_avatars,
+                        ui_prefs.show_timestamps,
+                        ui_prefs.show_hover_toolbar,
+                        ui_prefs.show_reactions,
+                        ui_prefs.highlight_mentions,
+                        ui_prefs.clock_24h,
+                        is_filtered,
+                    )
                 };
-                if let Some(message) = reply {
+
+                if let Some(message) = msg_action.reply {
+                    self.editing_message = None;
                     self.reply_to = Some(message);
                 }
-                if load_more {
+                if let Some(message) = msg_action.edit {
+                    self.reply_to = None;
+                    self.composer = message.content.clone();
+                    self.editing_message = Some(message);
+                }
+                if let Some(msg_id) = msg_action.delete {
+                    let _ = self.cmd_tx.send(UiCommand::DeleteMessage {
+                        channel: channel_id,
+                        message: msg_id,
+                    });
+                }
+                if let Some((msg_id, emoji, remove)) = msg_action.toggle_reaction {
+                    let _ = self.cmd_tx.send(UiCommand::ToggleReaction {
+                        channel: channel_id,
+                        message: msg_id,
+                        emoji,
+                        remove,
+                    });
+                }
+                if let Some(url) = msg_action.preview_image {
+                    self.preview_image = Some(url);
+                }
+                if msg_action.load_more {
                     let before = self
                         .messages
                         .get(&channel_id)
@@ -1400,7 +2171,12 @@ impl NexusApp {
                         before,
                     });
                 }
+
+                self.draw_pins_modal(ui.ctx(), &theme, channel_id);
             });
+
+        self.draw_quick_switcher(ui.ctx(), &theme);
+        self.draw_image_lightbox(ui.ctx(), &theme);
 
         if toggle_members {
             self.show_members = !self.show_members;
@@ -1442,7 +2218,7 @@ impl eframe::App for NexusApp {
                 theme,
                 themes: &mut self.themes,
                 prefs: &mut self.prefs,
-                engine: &mut self.engine,
+                audio: &self.audio,
                 me: self.me.as_ref(),
                 connection: &self.connection,
                 logout: &mut logout,
@@ -1461,10 +2237,28 @@ impl eframe::App for NexusApp {
             self.channels.clear();
             self.dms.clear();
             self.messages.clear();
+            self.guild_members.clear();
+            self.presences.clear();
+            self.guild_voice_states.clear();
+            self.user_cache.clear();
+            self.typing.clear();
+            self.unread.clear();
+            self.participants = None;
+            self.pins_cache.clear();
+            self.pins_open = false;
+            self.pending_files.clear();
+            self.editing_message = None;
+            self.reply_to = None;
+            self.preview_image = None;
+            self.quick_switcher_open = false;
             self.selected_guild = None;
             self.selected_channel = None;
+            self.login_token.clear();
+            self.login_password.clear();
+            self.mfa_code.clear();
+            self.prefs.token.clear();
             self.voice = VoiceBarState::default();
-            self.engine.disconnect_voice();
+            self.audio.disconnect_voice();
             self.prefs.save();
         }
 
@@ -1488,15 +2282,12 @@ impl eframe::App for NexusApp {
                 });
         }
 
-        // Fast frames only while something actually moves: voice meters, typing
-        // indicators, open dialogs or a pointer over the window. Idle screens
-        // drop to 5 Hz instead of burning a full core.
+        let audio_snap = self.audio.snapshot();
         let busy = self.voice.connected
-            || self.engine.in_voice()
+            || audio_snap.in_voice
             || !self.typing.is_empty()
             || self.settings.open
             || self.toast.is_some();
-        // Any real input restarts a short 30 Hz window for hover transitions.
         let active = ui.ctx().input(|i| {
             i.pointer.delta() != egui::Vec2::ZERO
                 || i.events.iter().any(|event| {
@@ -1532,4 +2323,96 @@ impl eframe::App for NexusApp {
     fn on_exit(&mut self) {
         self.prefs.save();
     }
+}
+
+#[cfg(target_os = "windows")]
+fn pick_files_dialog() -> Vec<std::path::PathBuf> {
+    use std::ffi::c_void;
+    use std::path::PathBuf;
+
+    #[repr(C)]
+    struct OpenFileNameW {
+        l_struct_size: u32,
+        hwnd_owner: *mut c_void,
+        h_instance: *mut c_void,
+        lpstr_filter: *const u16,
+        lpstr_custom_filter: *mut u16,
+        n_max_cust_filter: u32,
+        n_filter_index: u32,
+        lpstr_file: *mut u16,
+        n_max_file: u32,
+        lpstr_file_title: *mut u16,
+        n_max_file_title: u32,
+        lpstr_initial_dir: *const u16,
+        lpstr_title: *const u16,
+        flags: u32,
+        n_file_offset: u16,
+        n_file_extension: u16,
+        lpstr_def_ext: *const u16,
+        l_cust_data: usize,
+        lpfn_hook: *const c_void,
+        lp_template_name: *const u16,
+        pv_reserved: *mut c_void,
+        dw_reserved: u32,
+        flags_ex: u32,
+    }
+
+    const OFN_ALLOWMULTISELECT: u32 = 0x0000_0200;
+    const OFN_EXPLORER: u32 = 0x0008_0000;
+    const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+    const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+
+    #[link(name = "comdlg32")]
+    unsafe extern "system" {
+        fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+    }
+
+    let mut buf = vec![0u16; 8192];
+    let title: Vec<u16> = "Выберите файлы\0".encode_utf16().collect();
+    let filter: Vec<u16> = "All Files\0*.*\0\0".encode_utf16().collect();
+    let mut ofn = OpenFileNameW {
+        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: std::ptr::null_mut(),
+        h_instance: std::ptr::null_mut(),
+        lpstr_filter: filter.as_ptr(),
+        lpstr_custom_filter: std::ptr::null_mut(),
+        n_max_cust_filter: 0,
+        n_filter_index: 1,
+        lpstr_file: buf.as_mut_ptr(),
+        n_max_file: buf.len() as u32,
+        lpstr_file_title: std::ptr::null_mut(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: std::ptr::null(),
+        lpstr_title: title.as_ptr(),
+        flags: OFN_ALLOWMULTISELECT | OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR,
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: std::ptr::null(),
+        l_cust_data: 0,
+        lpfn_hook: std::ptr::null(),
+        lp_template_name: std::ptr::null(),
+        pv_reserved: std::ptr::null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return Vec::new();
+    }
+    let parts: Vec<String> = buf
+        .split(|&c| c == 0)
+        .take_while(|s| !s.is_empty())
+        .map(String::from_utf16_lossy)
+        .collect();
+    if parts.len() <= 1 {
+        parts.into_iter().map(PathBuf::from).collect()
+    } else {
+        let dir = PathBuf::from(&parts[0]);
+        parts[1..].iter().map(|f| dir.join(f)).collect()
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn pick_files_dialog() -> Vec<std::path::PathBuf> {
+    Vec::new()
 }

@@ -1,24 +1,21 @@
 //! The networking worker: owns the tokio runtime, the REST client and the
-//! gateway, and talks to the UI over plain `std::sync::mpsc` channels.
-//!
-//! Everything here is deliberately free of `reqwest::blocking`/`async` leaking
-//! into the UI thread: the UI polls a receiver, the worker polls a receiver.
+//! gateway, and talks to the UI over async/std channels without busy-polling.
 
 use nexus_core::auth::{AuthClient, LoginOutcome, QrEvent, QrSession};
 use nexus_core::browser_login::BrowserSession;
 use nexus_core::gateway::{self, GatewayCommand, GatewayConfig, GatewayHandle};
 use nexus_core::models::{self, Event, VoiceServerUpdate, VoiceState};
-use nexus_core::voice::{self, VoiceCredentials};
+use nexus_core::voice::{self, VoiceCredentials, VoiceSession};
 use nexus_core::{Id, Rest};
 use nexus_ui::bridge::LoginChallenge;
 use nexus_ui::{UiCommand, UiEvent};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::Sender;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use tokio::sync::mpsc as tmpsc;
 use tracing::{debug, info, warn};
 
-/// Messages from the QR thread to the worker.
+/// Messages from the QR / browser login tasks to the worker.
 enum QrMsg {
     Code(String),
     Scanned(String),
@@ -29,7 +26,7 @@ enum QrMsg {
 
 /// Handle held by `main` so the worker thread outlives the app.
 pub struct NetHandle {
-    pub cmd_tx: Sender<UiCommand>,
+    pub cmd_tx: tmpsc::UnboundedSender<UiCommand>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -52,7 +49,7 @@ impl Drop for NetHandle {
 }
 
 pub fn spawn(evt_tx: Sender<UiEvent>) -> NetHandle {
-    let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+    let (cmd_tx, cmd_rx) = tmpsc::unbounded_channel();
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
     let thread = std::thread::Builder::new()
@@ -80,9 +77,12 @@ struct Net {
     /// Kept between a password login and the two-factor answer.
     auth: Option<AuthClient>,
     mfa_ticket: Option<String>,
-    /// Live QR (remote auth) session, driven by its own thread.
-    qr_rx: Option<std::sync::mpsc::Receiver<QrMsg>>,
-    qr_stop: Option<Arc<AtomicBool>>,
+    /// Live QR / browser auth task on the tokio runtime.
+    qr_rx: Option<tmpsc::UnboundedReceiver<QrMsg>>,
+    qr_task: Option<tokio::task::JoinHandle<()>>,
+    /// Active voice handshake task.
+    voice_rx: Option<tmpsc::UnboundedReceiver<Result<VoiceSession, String>>>,
+    voice_task: Option<tokio::task::JoinHandle<()>>,
     /// Guild we asked to join, and the two halves of the voice handshake.
     pending_voice: Option<(Id, Id)>,
     voice_state: Option<VoiceState>,
@@ -102,7 +102,9 @@ impl Net {
             auth: None,
             mfa_ticket: None,
             qr_rx: None,
-            qr_stop: None,
+            qr_task: None,
+            voice_rx: None,
+            voice_task: None,
             pending_voice: None,
             voice_state: None,
             voice_server: None,
@@ -123,6 +125,12 @@ impl Net {
     }
 
     async fn login(&mut self, token: String) {
+        if let Some(old_gw) = self.gateway.take() {
+            let _ = old_gw.commands.send(GatewayCommand::Shutdown);
+            old_gw.shutdown().await;
+        }
+        self.stop_voice_handshake();
+
         let rest = match Rest::new(token) {
             Ok(rest) => rest,
             Err(e) => {
@@ -264,138 +272,106 @@ impl Net {
     /// QR / remote auth: the phone approves the session and hands us its token.
     fn start_qr(&mut self) {
         self.stop_qr();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_thread = stop.clone();
-        let spawned = std::thread::Builder::new()
-            .name("nexus-qr-auth".into())
-            .spawn(move || {
-                let runtime = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(runtime) => runtime,
+        let (tx, rx) = tmpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            let mut session = match QrSession::connect().await {
+                Ok(session) => session,
+                Err(e) => {
+                    let _ = tx.send(QrMsg::Closed(e.to_string()));
+                    return;
+                }
+            };
+            loop {
+                match session.poll().await {
+                    Ok(QrEvent::Pending) => {}
+                    Ok(QrEvent::ShowCode { url, .. }) => {
+                        if tx.send(QrMsg::Code(url)).is_err() {
+                            session.cancel().await;
+                            return;
+                        }
+                    }
+                    Ok(QrEvent::Scanned { user }) => {
+                        if tx.send(QrMsg::Scanned(user)).is_err() {
+                            session.cancel().await;
+                            return;
+                        }
+                    }
+                    Ok(QrEvent::Token { token }) => {
+                        let _ = tx.send(QrMsg::Token(token));
+                        return;
+                    }
+                    Ok(QrEvent::Closed(reason)) => {
+                        let _ = tx.send(QrMsg::Closed(reason));
+                        return;
+                    }
                     Err(e) => {
                         let _ = tx.send(QrMsg::Closed(e.to_string()));
                         return;
                     }
-                };
-                runtime.block_on(async move {
-                    let mut session = match QrSession::connect().await {
-                        Ok(session) => session,
-                        Err(e) => {
-                            let _ = tx.send(QrMsg::Closed(e.to_string()));
-                            return;
-                        }
-                    };
-                    loop {
-                        if stop_thread.load(Ordering::Relaxed) {
-                            session.cancel().await;
-                            return;
-                        }
-                        match session.poll().await {
-                            Ok(QrEvent::Pending) => {}
-                            Ok(QrEvent::ShowCode { url, .. }) => {
-                                if tx.send(QrMsg::Code(url)).is_err() {
-                                    return;
-                                }
-                            }
-                            Ok(QrEvent::Scanned { user }) => {
-                                if tx.send(QrMsg::Scanned(user)).is_err() {
-                                    return;
-                                }
-                            }
-                            Ok(QrEvent::Token { token }) => {
-                                let _ = tx.send(QrMsg::Token(token));
-                                return;
-                            }
-                            Ok(QrEvent::Closed(reason)) => {
-                                let _ = tx.send(QrMsg::Closed(reason));
-                                return;
-                            }
-                            Err(e) => {
-                                let _ = tx.send(QrMsg::Closed(e.to_string()));
-                                return;
-                            }
-                        }
-                    }
-                });
-            });
-        if spawned.is_err() {
-            self.emit(UiEvent::LoginFailed("could not start the QR thread".into()));
-            return;
-        }
+                }
+            }
+        });
         self.qr_rx = Some(rx);
-        self.qr_stop = Some(stop);
+        self.qr_task = Some(task);
     }
 
     /// Browser-assisted login: a real browser solves the captcha, we take the
     /// token out of the page once it lands in localStorage.
     fn start_browser(&mut self) {
         self.stop_qr();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_thread = stop.clone();
-        let spawned = std::thread::Builder::new()
-            .name("nexus-browser-auth".into())
-            .spawn(move || {
-                let runtime = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
+        let (tx, rx) = tmpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            let mut session = match tokio::task::spawn_blocking(BrowserSession::open).await {
+                Ok(Ok(session)) => session,
+                Ok(Err(e)) => {
+                    let _ = tx.send(QrMsg::Closed(e.to_string()));
+                    return;
+                }
+                Err(e) => {
+                    let _ = tx.send(QrMsg::Closed(e.to_string()));
+                    return;
+                }
+            };
+            let _ = tx.send(QrMsg::Notice(
+                "браузер открыт: войдите в Discord, токен заберётся сам".into(),
+            ));
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
+            while std::time::Instant::now() < deadline {
+                match session
+                    .wait_for_token(std::time::Duration::from_secs(2))
+                    .await
                 {
-                    Ok(runtime) => runtime,
+                    Ok(token) => {
+                        let _ = tx.send(QrMsg::Token(token));
+                        return;
+                    }
+                    Err(nexus_core::Error::Timeout(_)) => continue,
                     Err(e) => {
                         let _ = tx.send(QrMsg::Closed(e.to_string()));
                         return;
                     }
-                };
-                runtime.block_on(async move {
-                    let mut session = match BrowserSession::open() {
-                        Ok(session) => session,
-                        Err(e) => {
-                            let _ = tx.send(QrMsg::Closed(e.to_string()));
-                            return;
-                        }
-                    };
-                    let _ = tx.send(QrMsg::Notice(
-                        "браузер открыт: войдите в Discord, токен заберётся сам".into(),
-                    ));
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(300);
-                    while std::time::Instant::now() < deadline {
-                        if stop_thread.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        match session
-                            .wait_for_token(std::time::Duration::from_secs(2))
-                            .await
-                        {
-                            Ok(token) => {
-                                let _ = tx.send(QrMsg::Token(token));
-                                return;
-                            }
-                            Err(_) => continue,
-                        }
-                    }
-                    let _ = tx.send(QrMsg::Closed(
-                        "браузер закрылся, так и не отдав токен".into(),
-                    ));
-                });
-            });
-        if spawned.is_err() {
-            self.emit(UiEvent::LoginFailed(
-                "could not start the browser thread".into(),
+                }
+            }
+            let _ = tx.send(QrMsg::Closed(
+                "время ожидания входа через браузер истекло".into(),
             ));
-            return;
-        }
+        });
         self.qr_rx = Some(rx);
-        self.qr_stop = Some(stop);
+        self.qr_task = Some(task);
     }
 
     fn stop_qr(&mut self) {
-        if let Some(stop) = self.qr_stop.take() {
-            stop.store(true, Ordering::Relaxed);
+        if let Some(task) = self.qr_task.take() {
+            task.abort();
         }
         self.qr_rx = None;
+    }
+
+    fn stop_voice_handshake(&mut self) {
+        if let Some(task) = self.voice_task.take() {
+            task.abort();
+        }
+        self.voice_rx = None;
     }
 
     async fn on_qr(&mut self, message: QrMsg) {
@@ -414,18 +390,22 @@ impl Net {
             }
             QrMsg::Closed(reason) => {
                 self.stop_qr();
-                self.emit(UiEvent::LoginFailed(format!("QR login stopped: {reason}")));
+                self.emit(UiEvent::LoginFailed(format!("Login stopped: {reason}")));
             }
         }
     }
 
     async fn logout(&mut self) {
+        self.stop_qr();
+        self.stop_voice_handshake();
         if let Some(gateway) = self.gateway.take() {
             let _ = gateway.commands.send(GatewayCommand::Shutdown);
             gateway.shutdown().await;
         }
         self.rest = None;
         self.me = None;
+        self.auth = None;
+        self.mfa_ticket = None;
         self.voice_state = None;
         self.voice_server = None;
         self.pending_voice = None;
@@ -481,11 +461,83 @@ impl Net {
                 channel,
                 content,
                 reply,
+                files,
             } => {
                 if let Some(rest) = &self.rest {
-                    match rest.send_message(channel, &content, reply, &[]).await {
+                    match rest.send_message(channel, &content, reply, &files).await {
                         Ok(message) => self.emit(UiEvent::MessageSent(message)),
                         Err(e) => self.notice(format!("message not sent: {e}")),
+                    }
+                }
+            }
+            UiCommand::EditMessage {
+                channel,
+                message,
+                content,
+            } => {
+                if let Some(rest) = &self.rest {
+                    match rest.edit_message(channel, message, &content).await {
+                        Ok(updated) => {
+                            let partial = models::PartialMessage {
+                                id: updated.id,
+                                channel_id: updated.channel_id,
+                                content: Some(updated.content),
+                                edited_timestamp: updated.edited_timestamp,
+                                embeds: Some(updated.embeds),
+                                attachments: Some(updated.attachments),
+                                pinned: Some(updated.pinned),
+                            };
+                            self.emit(UiEvent::Gateway(Event::MessageUpdate(partial)));
+                        }
+                        Err(e) => self.notice(format!("edit failed: {e}")),
+                    }
+                }
+            }
+            UiCommand::DeleteMessage { channel, message } => {
+                if let Some(rest) = &self.rest {
+                    match rest.delete_message(channel, message).await {
+                        Ok(()) => {
+                            self.emit(UiEvent::Gateway(Event::MessageDelete {
+                                id: message,
+                                channel_id: channel,
+                            }));
+                        }
+                        Err(e) => self.notice(format!("delete failed: {e}")),
+                    }
+                }
+            }
+            UiCommand::ToggleReaction {
+                channel,
+                message,
+                emoji,
+                remove,
+            } => {
+                if let Some(rest) = &self.rest {
+                    let res = if remove {
+                        rest.remove_reaction(channel, message, &emoji).await
+                    } else {
+                        rest.add_reaction(channel, message, &emoji).await
+                    };
+                    if let Err(e) = res {
+                        self.notice(format!("reaction failed: {e}"));
+                    }
+                }
+            }
+            UiCommand::FetchPins { channel } => {
+                if let Some(rest) = &self.rest {
+                    match rest.pinned_messages(channel).await {
+                        Ok(messages) => {
+                            self.emit(UiEvent::PinnedMessages { channel, messages });
+                        }
+                        Err(e) => self.notice(format!("could not load pins: {e}")),
+                    }
+                }
+            }
+            UiCommand::FetchGuildMembers { guild } => {
+                if let Some(rest) = &self.rest {
+                    match rest.guild_members(guild, 200).await {
+                        Ok(members) => self.emit(UiEvent::GuildMembers { guild, members }),
+                        Err(e) => debug!(%guild, %e, "guild members unavailable"),
                     }
                 }
             }
@@ -495,6 +547,7 @@ impl Net {
                 }
             }
             UiCommand::JoinVoice { guild, channel } => {
+                self.stop_voice_handshake();
                 self.pending_voice = Some((guild, channel));
                 self.voice_state = None;
                 self.voice_server = None;
@@ -508,7 +561,10 @@ impl Net {
                 }
             }
             UiCommand::LeaveVoice { guild } => {
+                self.stop_voice_handshake();
                 self.pending_voice = None;
+                self.voice_state = None;
+                self.voice_server = None;
                 if let Some(gateway) = &self.gateway {
                     let _ = gateway.commands.send(GatewayCommand::UpdateVoiceState {
                         guild_id: guild,
@@ -529,7 +585,10 @@ impl Net {
                 self.self_mute = mute;
                 self.self_deaf = deaf;
                 if let Some(gateway) = &self.gateway {
-                    let channel = self.pending_voice.map(|(_, c)| c);
+                    let channel = self
+                        .pending_voice
+                        .map(|(_, c)| c)
+                        .or_else(|| self.voice_state.as_ref().and_then(|s| s.channel_id));
                     let _ = gateway.commands.send(GatewayCommand::UpdateVoiceState {
                         guild_id: guild,
                         channel_id: channel,
@@ -566,11 +625,27 @@ impl Net {
             }
             Event::VoiceStateUpdate(state) => {
                 if self.me.as_ref().map(|u| u.id) == Some(state.user_id) {
-                    self.voice_state = Some(state.clone());
-                    self.try_voice().await;
+                    if state.channel_id.is_none() {
+                        self.pending_voice = None;
+                        self.voice_state = None;
+                    } else if self
+                        .pending_voice
+                        .map(|(g, _)| state.guild_id == Some(g))
+                        .unwrap_or(false)
+                    {
+                        self.voice_state = Some(state.clone());
+                        self.try_voice().await;
+                    } else {
+                        self.voice_state = Some(state.clone());
+                    }
                 }
             }
-            Event::VoiceServerUpdate(update) => {
+            Event::VoiceServerUpdate(update)
+                if self
+                    .pending_voice
+                    .map(|(g, _)| update.guild_id == Some(g))
+                    .unwrap_or(false) =>
+            {
                 self.voice_server = Some(update.clone());
                 self.try_voice().await;
             }
@@ -579,7 +654,7 @@ impl Net {
         self.emit(UiEvent::Gateway(event));
     }
 
-    /// Both halves of the voice handshake are in: perform it off-thread.
+    /// Both halves of the voice handshake are in: perform it asynchronously.
     async fn try_voice(&mut self) {
         let (Some((guild_id, _channel)), Some(state), Some(server)) = (
             self.pending_voice,
@@ -608,83 +683,93 @@ impl Net {
             self_deaf: self.self_deaf,
         };
         self.pending_voice = None;
-        let evt = self.evt.clone();
-        std::thread::Builder::new()
-            .name("nexus-voice-handshake".into())
-            .spawn(move || {
-                let runtime = match tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                {
-                    Ok(rt) => rt,
-                    Err(e) => {
-                        let _ = evt.send(UiEvent::VoiceFailed(e.to_string()));
-                        return;
-                    }
-                };
-                match runtime.block_on(voice::connect(creds)) {
-                    Ok(session) => {
-                        let _ = evt.send(UiEvent::VoiceReady(Box::new(session)));
-                    }
-                    Err(e) => {
-                        let _ = evt.send(UiEvent::VoiceFailed(e.to_string()));
-                    }
-                }
-            })
-            .ok();
+        self.stop_voice_handshake();
+
+        let (tx, rx) = tmpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            let res = voice::connect(creds).await.map_err(|e| e.to_string());
+            let _ = tx.send(res);
+        });
+        self.voice_rx = Some(rx);
+        self.voice_task = Some(task);
     }
 }
 
-async fn worker(evt: Sender<UiEvent>, cmd_rx: Receiver<UiCommand>, stop: Arc<AtomicBool>) {
+async fn recv_opt<T>(rx: &mut Option<tmpsc::UnboundedReceiver<T>>) -> Option<T> {
+    match rx.as_mut() {
+        Some(r) => r.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn recv_gateway(gw: &mut Option<GatewayHandle>) -> Option<Event> {
+    match gw.as_mut() {
+        Some(g) => g.events.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn worker(
+    evt: Sender<UiEvent>,
+    mut cmd_rx: tmpsc::UnboundedReceiver<UiCommand>,
+    stop: Arc<AtomicBool>,
+) {
     let mut net = Net::new(evt);
-    let mut last_poll = Instant::now();
 
     loop {
-        // Drain UI commands.
-        loop {
-            match cmd_rx.try_recv() {
-                Ok(command) => net.handle(command).await,
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    net.logout().await;
-                    return;
-                }
-            }
-        }
         if stop.load(Ordering::Relaxed) {
             net.logout().await;
             return;
         }
 
-        // Drain gateway events.
-        let mut events = Vec::new();
-        if let Some(gateway) = &mut net.gateway {
-            while let Ok(event) = gateway.events.try_recv() {
-                events.push(event);
-            }
-            if gateway.is_finished() {
-                net.gateway = None;
-                net.notice("gateway stopped");
-            }
-        }
-        for event in events {
-            net.gateway_event(event).await;
-        }
+        tokio::select! {
+            biased;
 
-        // Drain the QR thread.
-        let mut qr_messages = Vec::new();
-        if let Some(rx) = &net.qr_rx {
-            while let Ok(message) = rx.try_recv() {
-                qr_messages.push(message);
+            cmd = cmd_rx.recv() => {
+                match cmd {
+                    Some(command) => {
+                        net.handle(command).await;
+                        while let Ok(more) = cmd_rx.try_recv() {
+                            net.handle(more).await;
+                        }
+                    }
+                    None => {
+                        net.logout().await;
+                        return;
+                    }
+                }
+            }
+
+            ev = recv_gateway(&mut net.gateway) => {
+                match ev {
+                    Some(event) => net.gateway_event(event).await,
+                    None => {
+                        net.gateway = None;
+                        net.notice("gateway stopped");
+                    }
+                }
+            }
+
+            qr = recv_opt(&mut net.qr_rx) => {
+                match qr {
+                    Some(msg) => net.on_qr(msg).await,
+                    None => {
+                        net.qr_rx = None;
+                        net.qr_task = None;
+                    }
+                }
+            }
+
+            voice_res = recv_opt(&mut net.voice_rx) => {
+                net.voice_rx = None;
+                net.voice_task = None;
+                if let Some(res) = voice_res {
+                    match res {
+                        Ok(session) => net.emit(UiEvent::VoiceReady(Box::new(session))),
+                        Err(e) => net.emit(UiEvent::VoiceFailed(e)),
+                    }
+                }
             }
         }
-        for message in qr_messages {
-            net.on_qr(message).await;
-        }
-
-        if last_poll.elapsed() > Duration::from_millis(10) {
-            last_poll = Instant::now();
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }

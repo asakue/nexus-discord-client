@@ -161,6 +161,55 @@ impl Channel {
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct PartialUser {
+    pub id: Id,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct GuildMember {
+    #[serde(default)]
+    pub user: Option<User>,
+    #[serde(default)]
+    pub nick: Option<String>,
+    #[serde(default)]
+    pub roles: Vec<Id>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct PresenceUpdate {
+    pub user: PartialUser,
+    #[serde(default)]
+    pub guild_id: Option<Id>,
+    #[serde(default)]
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct PartialMessage {
+    pub id: Id,
+    pub channel_id: Id,
+    #[serde(default)]
+    pub content: Option<String>,
+    #[serde(default)]
+    pub edited_timestamp: Option<String>,
+    #[serde(default)]
+    pub embeds: Option<Vec<Embed>>,
+    #[serde(default)]
+    pub attachments: Option<Vec<Attachment>>,
+    #[serde(default)]
+    pub pinned: Option<bool>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct ReactionEvent {
+    pub user_id: Id,
+    pub channel_id: Id,
+    pub message_id: Id,
+    #[serde(default)]
+    pub emoji: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct Guild {
     pub id: Id,
     #[serde(default)]
@@ -171,6 +220,12 @@ pub struct Guild {
     pub owner_id: Option<Id>,
     #[serde(default)]
     pub channels: Vec<Channel>,
+    #[serde(default)]
+    pub members: Vec<GuildMember>,
+    #[serde(default)]
+    pub presences: Vec<PresenceUpdate>,
+    #[serde(default)]
+    pub voice_states: Vec<VoiceState>,
     #[serde(default)]
     pub member_count: Option<u32>,
     #[serde(default)]
@@ -357,7 +412,7 @@ pub struct TypingStart {
     pub timestamp: u64,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 pub struct VoiceState {
     #[serde(default)]
     pub guild_id: Option<Id>,
@@ -398,11 +453,14 @@ pub enum Event {
     ChannelUpdate(Channel),
     ChannelDelete(Id),
     MessageCreate(Message),
-    MessageUpdate(Message),
+    MessageUpdate(PartialMessage),
     MessageDelete {
         id: Id,
         channel_id: Id,
     },
+    MessageReactionAdd(ReactionEvent),
+    MessageReactionRemove(ReactionEvent),
+    PresenceUpdate(PresenceUpdate),
     TypingStart(TypingStart),
     VoiceStateUpdate(VoiceState),
     VoiceServerUpdate(VoiceServerUpdate),

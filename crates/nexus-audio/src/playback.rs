@@ -27,13 +27,24 @@ pub fn output_devices() -> Vec<DeviceInfo> {
     }
 }
 
-#[derive(Default)]
 pub struct PlaybackShared {
     queue: Mutex<VecDeque<f32>>,
     volume_bits: AtomicU32,
     underruns: AtomicU64,
     played: AtomicU64,
     peak_bits: AtomicU32,
+}
+
+impl Default for PlaybackShared {
+    fn default() -> Self {
+        PlaybackShared {
+            queue: Mutex::new(VecDeque::new()),
+            volume_bits: AtomicU32::new(1.0f32.to_bits()),
+            underruns: AtomicU64::new(0),
+            played: AtomicU64::new(0),
+            peak_bits: AtomicU32::new(0),
+        }
+    }
 }
 
 impl PlaybackShared {
@@ -43,12 +54,7 @@ impl PlaybackShared {
     }
 
     pub fn volume(&self) -> f32 {
-        let v = f32::from_bits(self.volume_bits.load(Ordering::Relaxed));
-        if v == 0.0 {
-            1.0
-        } else {
-            v
-        }
+        f32::from_bits(self.volume_bits.load(Ordering::Relaxed))
     }
 
     pub fn underruns(&self) -> u64 {
@@ -243,5 +249,15 @@ mod tests {
         let mut out = vec![0f32; 2];
         shared.fill(&mut out, 1);
         assert!((out[0] - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn volume_zero_mutes_output() {
+        let shared = PlaybackShared::default();
+        shared.set_volume(0.0);
+        shared.push(&[1.0, -0.75]);
+        let mut out = vec![1f32; 2];
+        shared.fill(&mut out, 1);
+        assert_eq!(out, vec![0.0, 0.0]);
     }
 }

@@ -8,10 +8,12 @@ pub mod jitter;
 pub mod playback;
 pub mod rtp;
 pub mod transport;
+pub mod worker;
 
 pub use dsp::{DspConfig, FrameStats, VoiceProcessor};
 pub use engine::{AudioEngine, EngineConfig, TickReport};
 pub use jitter::{JitterBuffer, JitterStats};
+pub use worker::{AudioHandle, AudioSnapshot};
 
 #[derive(Debug, thiserror::Error)]
 pub enum AudioError {

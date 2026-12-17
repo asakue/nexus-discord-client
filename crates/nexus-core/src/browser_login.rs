@@ -99,7 +99,6 @@ impl BrowserSession {
         let child = Command::new(&executable)
             .arg(format!("--remote-debugging-port={port}"))
             .arg(format!("--user-data-dir={}", profile.display()))
-            .arg("--remote-allow-origins=*")
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
             .arg("--disable-features=Translate")
@@ -153,19 +152,6 @@ impl BrowserSession {
         ports
     }
 
-    /// Debug ports of Chromium browsers that are listening right now. The user
-    /// may well sign in in a window an earlier run of the app opened, so we look
-    /// a little wider than the port we own.
-    fn scan_ports(&self) -> Vec<u16> {
-        let mut ports = self.known_ports();
-        for port in 9330u16..=9560 {
-            if !ports.contains(&port) {
-                ports.push(port);
-            }
-        }
-        ports
-    }
-
     /// Ask a browser for the debugging endpoint of its Discord tab.
     fn find_target_on(&self, port: u16, timeout_ms: u64) -> Option<String> {
         cdp_target(port, timeout_ms)
@@ -198,24 +184,22 @@ impl BrowserSession {
     /// Poll until a page hands us a token (i.e. the person finished signing in).
     pub async fn wait_for_token(&mut self, timeout: Duration) -> Result<String> {
         let deadline = Instant::now() + timeout;
-        let mut tick: u32 = 0;
         self.register_port();
         let mut connected = false;
 
         while Instant::now() < deadline {
             if matches!(self.child.try_wait(), Ok(Some(_))) {
                 self.forget_port();
-                return Err(Error::Other("browser window was closed".into()));
+                return Err(Error::GatewayClosed("browser window was closed".into()));
             }
 
-            // Every fifth tick widen the search to every local debug port.
-            let ports = if tick.is_multiple_of(5) {
-                self.scan_ports()
-            } else {
-                self.known_ports()
-            };
+            let ports = self.known_ports();
             for port in ports {
-                let Some(url) = self.find_target_on(port, 300) else {
+                let target = tokio::task::spawn_blocking(move || cdp_target(port, 300))
+                    .await
+                    .ok()
+                    .flatten();
+                let Some(url) = target else {
                     continue;
                 };
                 if !connected {
@@ -232,7 +216,6 @@ impl BrowserSession {
                     Err(e) => debug!(%e, "token query failed, will retry"),
                 }
             }
-            tick += 1;
             tokio::time::sleep(Duration::from_millis(700)).await;
         }
         self.forget_port();
@@ -332,13 +315,17 @@ impl Drop for BrowserSession {
 /// for the connection to close, because Chrome's CDP server keeps it open.
 fn ureq_get_timeout(url: &str, timeout_ms: u64) -> Option<String> {
     use std::io::{BufRead, BufReader, Read, Write as _};
+    use std::net::ToSocketAddrs;
+    const MAX_CDP_BODY: usize = 2 * 1024 * 1024;
     let addr = url.trim_start_matches("http://");
     let (host, path) = addr.split_once('/')?;
-    let mut stream = std::net::TcpStream::connect(host).ok()?;
     let budget = Duration::from_millis(timeout_ms.max(50));
+    let sock_addr = host.to_socket_addrs().ok()?.next()?;
+    let stream = std::net::TcpStream::connect_timeout(&sock_addr, budget).ok()?;
     stream.set_read_timeout(Some(budget)).ok()?;
     stream.set_write_timeout(Some(budget)).ok()?;
 
+    let mut stream = stream;
     let eol = format!("{}{}", 13_u8 as char, 10_u8 as char);
     let request = format!(
         "GET /{path} HTTP/1.1{eol}Host: {host}{eol}Accept: application/json{eol}Connection: close{eol}{eol}"
@@ -362,7 +349,10 @@ fn ureq_get_timeout(url: &str, timeout_ms: u64) -> Option<String> {
             }
         }
     }
-    let len = content_length?;
+    let len = content_length?.min(MAX_CDP_BODY);
+    if content_length? > MAX_CDP_BODY {
+        return None;
+    }
     let mut body = vec![0u8; len];
     reader.read_exact(&mut body).ok()?;
     Some(String::from_utf8_lossy(&body).to_string())

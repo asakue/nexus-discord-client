@@ -153,13 +153,14 @@ audio opened: mic = ..., speakers = ..., codec = pcm-s16le
 ## Honest limitations
 
 - **Opus is behind a feature flag.** Discord voice requires Opus. Enable it with `--features nexus-audio/opus`, which needs a system `libopus` (vcpkg, MSYS2 or your distro's package). Without it the engine runs its full DSP + transport path with a PCM test codec, so you can verify everything except talking to Discord's voice servers. This is the one piece deliberately not vendored, because writing an Opus encoder from scratch is out of scope.
-- **DAVE / voice E2EE is not implemented.** Servers that enforce Discord's end-to-end encryption protocol can reject the voice connection.
+- **DAVE / voice E2EE is not implemented.** Modern `aead_xchacha20_poly1305_rtpsize` RTP transport encryption and persistent voice gateway heartbeating are implemented, while MLS-based DAVE E2EE servers may still reject the connection.
 - **Everything here is against Discord's ToS.** This is an unofficial client; signing in with a password, a QR approval or a copied token can all get the account terminated. Bot tokens (`Bot <token>`) work for the REST/gateway paths but bots cannot use the same voice flow.
-- Captchas cannot be automated (and should not be). If Discord decides your login needs one, use the QR tab.
-- Attachments and avatars are downloaded and drawn (crates/nexus-ui/src/ui/images.rs): profile pictures and guild icons are fetched on a worker thread, decoded with image, cached on disk and drawn as round textures. Message attachments are still listed rather than inlined, so there are no attachment previews yet.
-- No message search, threads, forums, DMs creation UI, or file upload UI (the REST layer can upload, the composer does not expose it yet).
+- **Token storage**: On Windows, remembered session tokens are encrypted with Windows DPAPI (`CryptProtectData`) before writing `prefs.json`. On Unix they are stored with `0600` permissions.
+- Captchas cannot be automated (and should not be). If Discord decides your login needs one, use the QR tab or browser login.
+- **Attachments & media**: avatars, server icons, and image attachments are downloaded on a worker thread (validated strictly against Discord CDN hosts without auth headers), LRU-bounded in memory (256 textures) and on disk (100 MiB / 400 files), and rendered inline with click-to-zoom lightbox. Files up to 25 MiB can be uploaded via the `+` button or drag-and-drop.
+- **Everyday chat**: channel message search (`Ctrl+F`), quick channel switcher (`Ctrl+K`), pinned messages viewer, message editing/deletion, reactions, multiline composer (`Shift+Enter`), and status selector are implemented; threads/forums and DM creation UI are not yet wired.
 - The theme studio is not covered by automated tests; it was verified by hand.
-- The window is single-process and polls the network worker every 10 ms; that is plenty for chat, and it keeps the audio path out of the async runtime.
+- Audio DSP and RTP transport run on a dedicated background thread (`nexus-audio`), and the Tokio networking worker uses `tokio::select!` without busy-polling.
 
 ## Layout of a frame
 

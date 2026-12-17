@@ -5,11 +5,13 @@ use crate::chat;
 use crate::theme::Theme;
 use crate::ui::{icons, Icon, Status};
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2,
+    self, Align2, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2,
 };
 use nexus_core::models::{Channel, ChannelKind, Guild, User};
 use nexus_core::Id;
 use std::collections::{HashMap, HashSet};
+
+pub type VoiceUsersMap = HashMap<Id, Vec<(String, Option<String>, Status)>>;
 
 #[derive(Default)]
 pub struct SidebarAction {
@@ -118,9 +120,18 @@ fn channel_row(ui: &mut Ui, theme: &Theme, name: &str, style: RowStyle) -> (egui
 
     let bright = style.selected || style.connected || style.unread;
     if style.unread && !style.selected {
-        painter.circle_filled(
-            Pos2::new(row.min.x + 2.0, row.center().y),
-            3.0,
+        let pill = Rect::from_min_size(
+            Pos2::new(rect.min.x, row.center().y - 4.0),
+            Vec2::new(4.0, 8.0),
+        );
+        painter.rect_filled(
+            pill,
+            CornerRadius {
+                nw: 0,
+                sw: 0,
+                ne: 3,
+                se: 3,
+            },
             theme.text_strong(),
         );
     }
@@ -160,6 +171,8 @@ fn dm_row(
     channel: &Channel,
     selected: bool,
     me: Option<&User>,
+    presences: &HashMap<Id, Status>,
+    unread: bool,
 ) -> (egui::Response, bool) {
     let m = &theme.metrics;
     let (rect, response) =
@@ -174,6 +187,22 @@ fn dm_row(
     } else if response.hovered() {
         ui.painter()
             .rect_filled(row, theme.radius(4.0), theme.overlay(0.05));
+    }
+    if unread && !selected {
+        let pill = Rect::from_min_size(
+            Pos2::new(rect.min.x, row.center().y - 4.0),
+            Vec2::new(4.0, 8.0),
+        );
+        ui.painter().rect_filled(
+            pill,
+            CornerRadius {
+                nw: 0,
+                sw: 0,
+                ne: 3,
+                se: 3,
+            },
+            theme.text_strong(),
+        );
     }
     let name = channel.label();
     let other = channel
@@ -194,18 +223,21 @@ fn dm_row(
         color,
         avatar_url.as_deref(),
     );
+    let status = other
+        .and_then(|u| presences.get(&u.id).copied())
+        .unwrap_or(Status::Offline);
     let painter = ui.painter();
     // Presence badge cut out of the avatar, like Discord's.
     let dot = Pos2::new(avatar_center.x + 11.0, avatar_center.y + 11.0);
     painter.circle_filled(dot, 7.0, theme.palette.bg_sidebar.0);
-    painter.circle_filled(dot, 5.0, Status::Online.color(theme));
+    painter.circle_filled(dot, 5.0, status.color(theme));
 
     painter.with_clip_rect(row).text(
         Pos2::new(row.min.x + 42.0, row.center().y),
         Align2::LEFT_CENTER,
         &name,
         FontId::proportional(m.font_channel - 1.0),
-        if selected || response.hovered() {
+        if selected || response.hovered() || unread {
             theme.text_strong()
         } else {
             theme.palette.text_muted.0
@@ -280,8 +312,9 @@ pub fn sidebar(
     collapsed: &HashSet<Id>,
     unread: &HashSet<Id>,
     me: Option<&User>,
+    presences: &HashMap<Id, Status>,
     voice_channel: Option<Id>,
-    voice_users: &HashMap<Id, Vec<(String, Status)>>,
+    voice_users: &VoiceUsersMap,
 ) -> SidebarAction {
     let mut action = SidebarAction::default();
     let full = ui.available_rect_before_wrap();
@@ -338,8 +371,15 @@ pub fn sidebar(
                     ui.add_space(2.0);
 
                     for channel in dms {
-                        let (response, clicked) =
-                            dm_row(ui, theme, channel, selected == Some(channel.id), me);
+                        let (response, clicked) = dm_row(
+                            ui,
+                            theme,
+                            channel,
+                            selected == Some(channel.id),
+                            me,
+                            presences,
+                            unread.contains(&channel.id),
+                        );
                         if let Some(name) = channel.name.as_deref() {
                             response.on_hover_text(name);
                         }
@@ -440,33 +480,31 @@ pub fn sidebar(
                                     "Войти в канал"
                                 });
 
-                                if connected {
-                                    for (name, status) in voice_users
-                                        .get(&channel.id)
-                                        .map(|v| v.as_slice())
-                                        .unwrap_or(&[])
-                                    {
+                                let participants = voice_users
+                                    .get(&channel.id)
+                                    .map(|v| v.as_slice())
+                                    .unwrap_or(&[]);
+                                if connected || !participants.is_empty() {
+                                    for (name, avatar_url, status) in participants {
                                         let (rect, _) = ui.allocate_exact_size(
                                             Vec2::new(ui.available_width(), 28.0),
                                             Sense::hover(),
                                         );
-                                        let painter = ui.painter();
                                         let avatar_center =
                                             Pos2::new(rect.min.x + 40.0, rect.center().y);
-                                        painter.circle_filled(
-                                            avatar_center,
-                                            10.0,
+                                        crate::ui::face(
+                                            ui,
+                                            Rect::from_center_size(
+                                                avatar_center,
+                                                Vec2::splat(20.0),
+                                            ),
+                                            name,
                                             crate::ui::name_color(name),
+                                            avatar_url.as_deref(),
                                         );
-                                        painter.text(
-                                            avatar_center,
-                                            Align2::CENTER_CENTER,
-                                            crate::ui::initials(name),
-                                            crate::ui::bold(9.0),
-                                            Color32::WHITE,
-                                        );
+                                        let painter = ui.painter();
                                         painter.circle_filled(
-                                            Pos2::new(avatar_center.x + 8.0, avatar_center.y + 8.0),
+                                            Pos2::new(avatar_center.x + 7.5, avatar_center.y + 7.5),
                                             4.0,
                                             status.color(theme),
                                         );

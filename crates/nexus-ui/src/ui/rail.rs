@@ -3,7 +3,9 @@
 
 use crate::theme::Theme;
 use crate::ui::{icons, Icon};
-use eframe::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, Response, Sense, Ui, Vec2};
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, Pos2, Rect, Response, Sense, Stroke, Ui, Vec2,
+};
 use nexus_core::models::Guild;
 use nexus_core::Id;
 use std::collections::HashMap;
@@ -18,15 +20,19 @@ pub struct RailAction {
 
 struct Tile {
     fill: Color32,
+    hover_fill: Option<Color32>,
     selected: bool,
     unread: bool,
     glyph: Option<&'static str>,
     icon: Option<Icon>,
+    icon_color: Color32,
+    icon_hover_color: Option<Color32>,
     mentions: u32,
     /// Server icon from the CDN, when the guild has one.
     url: Option<String>,
     /// Name used for the initials fallback.
     name: String,
+    glow: bool,
 }
 
 /// One rail tile drawn by hand so the pill and the morph can be animated.
@@ -72,18 +78,24 @@ fn tile(ui: &mut Ui, theme: &Theme, key: &str, tile: Tile) -> Response {
     let morph = hover_t.max(sel_t);
     let radius = 24.0 - 8.0 * morph;
     let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(m.rail_icon));
-    if tile.url.is_some() || (tile.glyph.is_none() && tile.icon.is_none()) {
-        crate::ui::guild_face(
-            ui,
-            icon_rect,
-            &tile.name,
-            tile.fill,
-            tile.url.as_deref(),
-            radius,
+    let bg = if response.hovered() {
+        tile.hover_fill.unwrap_or(tile.fill)
+    } else {
+        tile.fill
+    };
+    if tile.glow && tile.selected {
+        ui.painter().rect_stroke(
+            icon_rect.expand(2.0),
+            theme.radius(radius + 2.0),
+            Stroke::new(2.0, theme.palette.accent.alpha(0.55)),
+            egui::StrokeKind::Outside,
         );
+    }
+    if tile.url.is_some() || (tile.glyph.is_none() && tile.icon.is_none()) {
+        crate::ui::guild_face(ui, icon_rect, &tile.name, bg, tile.url.as_deref(), radius);
     } else {
         ui.painter()
-            .rect_filled(icon_rect, theme.radius(radius), tile.fill);
+            .rect_filled(icon_rect, theme.radius(radius), bg);
     }
     let painter = ui.painter();
 
@@ -97,12 +109,12 @@ fn tile(ui: &mut Ui, theme: &Theme, key: &str, tile: Tile) -> Response {
         );
     }
     if let Some(icon) = tile.icon {
-        icons::draw(
-            painter,
-            icon_rect.shrink(m.rail_icon * 0.28),
-            icon,
-            Color32::WHITE,
-        );
+        let fg = if response.hovered() {
+            tile.icon_hover_color.unwrap_or(tile.icon_color)
+        } else {
+            tile.icon_color
+        };
+        icons::draw(painter, icon_rect.shrink(m.rail_icon * 0.28), icon, fg);
     }
 
     if tile.mentions > 0 {
@@ -135,6 +147,7 @@ pub fn rail(
     selected: Option<Id>,
     unread: &HashMap<Id, u32>,
     mentions: &HashMap<Id, u32>,
+    rail_glow: bool,
 ) -> RailAction {
     let mut action = RailAction::default();
     let m = &theme.metrics;
@@ -151,13 +164,17 @@ pub fn rail(
             "home",
             Tile {
                 fill: theme.palette.accent.0,
+                hover_fill: Some(theme.palette.accent_hover.0),
                 selected: selected.is_none(),
                 unread: false,
                 glyph: None,
                 icon: Some(Icon::Logo),
+                icon_color: theme.palette.on_accent.0,
+                icon_hover_color: None,
                 mentions: 0,
                 url: None,
                 name: String::new(),
+                glow: rail_glow,
             },
         );
         if home.clicked() {
@@ -188,20 +205,24 @@ pub fn rail(
                             &guild.id.0.to_string(),
                             Tile {
                                 fill: color,
+                                hover_fill: None,
                                 selected: selected == Some(guild.id),
                                 unread: unread.get(&guild.id).copied().unwrap_or(0) > 0,
                                 glyph: None,
                                 icon: None,
+                                icon_color: Color32::WHITE,
+                                icon_hover_color: None,
                                 mentions: mentions.get(&guild.id).copied().unwrap_or(0),
                                 url: guild.icon_url(128),
                                 name: guild.name.clone(),
+                                glow: rail_glow,
                             },
                         );
                         if response.clicked() {
                             action.select = Some(Some(guild.id));
                         }
                         response.on_hover_text(&guild.name);
-                        ui.add_space(8.0);
+                        ui.add_space(m.rail_gap);
                     }
 
                     let add = tile(
@@ -210,20 +231,24 @@ pub fn rail(
                         "add",
                         Tile {
                             fill: theme.palette.bg_sidebar.0,
+                            hover_fill: Some(theme.palette.success.0),
                             selected: false,
                             unread: false,
                             glyph: None,
                             icon: Some(Icon::Plus),
+                            icon_color: theme.palette.success.0,
+                            icon_hover_color: Some(Color32::WHITE),
                             mentions: 0,
                             url: None,
                             name: String::new(),
+                            glow: false,
                         },
                     );
                     if add.clicked() {
                         action.add_server = true;
                     }
                     add.on_hover_text("Добавить сервер");
-                    ui.add_space(8.0);
+                    ui.add_space(m.rail_gap);
 
                     let explore = tile(
                         ui,
@@ -231,13 +256,17 @@ pub fn rail(
                         "explore",
                         Tile {
                             fill: theme.palette.bg_sidebar.0,
+                            hover_fill: Some(theme.palette.success.0),
                             selected: false,
                             unread: false,
                             glyph: None,
                             icon: Some(Icon::Compass),
+                            icon_color: theme.palette.success.0,
+                            icon_hover_color: Some(Color32::WHITE),
                             mentions: 0,
                             url: None,
                             name: String::new(),
+                            glow: false,
                         },
                     );
                     if explore.clicked() {

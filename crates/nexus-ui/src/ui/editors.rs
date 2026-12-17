@@ -93,10 +93,12 @@ fn row(
 }
 
 /// Discord's pill switch.
-pub fn switch(ui: &mut Ui, theme: &Theme, value: &mut bool) -> bool {
+pub fn switch(ui: &mut Ui, theme: &Theme, value: &mut bool, salt: &str) -> bool {
     let desired = Vec2::new(40.0, 24.0);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
-    let t = ui.ctx().animate_bool(ui.scope_id().with("switch"), *value);
+    let t = ui
+        .ctx()
+        .animate_bool(ui.scope_id().with("switch").with(salt), *value);
     let track = if *value {
         theme.palette.accent.0
     } else {
@@ -118,7 +120,7 @@ pub fn switch(ui: &mut Ui, theme: &Theme, value: &mut bool) -> bool {
 pub fn toggle_row(ui: &mut Ui, theme: &Theme, title: &str, hint: &str, value: &mut bool) -> bool {
     let mut state = *value;
     let changed = row(ui, theme, title, hint, Rule::Hairline, |ui, theme| {
-        switch(ui, theme, &mut state)
+        switch(ui, theme, &mut state, title)
     });
     if changed {
         *value = state;

@@ -6,9 +6,9 @@ use crate::prefs::Prefs;
 use crate::theme::{Theme, ThemeManager};
 use crate::ui::{customize, editors};
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2,
+    self, Align2, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2,
 };
-use nexus_audio::AudioEngine;
+use nexus_audio::{capture::DeviceInfo, AudioEngine, AudioHandle};
 use nexus_core::models::{ConnectionStatus, User};
 use std::time::Instant;
 
@@ -57,8 +57,8 @@ impl Tab {
         match self {
             Tab::Account => "Мой аккаунт",
             Tab::Profile => "Профиль",
-            Tab::Privacy => "Конфиденциальность и безопасность",
-            Tab::Apps => "Авторизованные приложения",
+            Tab::Privacy => "Конфиденциальность",
+            Tab::Apps => "Приложения",
             Tab::Devices => "Устройства",
             Tab::Appearance => "Внешний вид",
             Tab::Voice => "Голос и видео",
@@ -80,6 +80,9 @@ pub struct SettingsState {
     pub tab: Tab,
     pub new_theme: String,
     pub flash: Option<(String, Instant)>,
+    pub cached_inputs: Vec<DeviceInfo>,
+    pub cached_outputs: Vec<DeviceInfo>,
+    pub devices_loaded: bool,
 }
 
 impl Default for SettingsState {
@@ -89,6 +92,9 @@ impl Default for SettingsState {
             tab: Tab::Appearance,
             new_theme: String::new(),
             flash: None,
+            cached_inputs: Vec::new(),
+            cached_outputs: Vec::new(),
+            devices_loaded: false,
         }
     }
 }
@@ -102,6 +108,12 @@ impl SettingsState {
     pub fn flash(&mut self, text: impl Into<String>) {
         self.flash = Some((text.into(), Instant::now()));
     }
+
+    pub fn refresh_devices(&mut self) {
+        self.cached_inputs = AudioEngine::input_devices();
+        self.cached_outputs = AudioEngine::output_devices();
+        self.devices_loaded = true;
+    }
 }
 
 /// Everything the panels need to read or mutate.
@@ -109,14 +121,14 @@ pub struct Args<'a> {
     pub theme: Theme,
     pub themes: &'a mut ThemeManager,
     pub prefs: &'a mut Prefs,
-    pub engine: &'a mut AudioEngine,
+    pub audio: &'a AudioHandle,
     pub me: Option<&'a User>,
     pub connection: &'a ConnectionStatus,
     pub logout: &'a mut bool,
     pub theme_changed: &'a mut bool,
 }
 
-const NAV_W: f32 = 218.0;
+const NAV_W: f32 = 248.0;
 
 fn nav_item(ui: &mut Ui, theme: &Theme, label: &str, selected: bool) -> bool {
     let (rect, response) = ui.allocate_exact_size(
@@ -134,7 +146,7 @@ fn nav_item(ui: &mut Ui, theme: &Theme, label: &str, selected: bool) -> bool {
         Pos2::new(rect.min.x + 10.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
-        FontId::proportional(15.0),
+        FontId::proportional(14.0),
         if selected {
             theme.text_strong()
         } else {
@@ -184,6 +196,7 @@ pub fn window(ctx: &egui::Context, state: &mut SettingsState, args: &mut Args<'_
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
             egui::ScrollArea::vertical()
+                .id_salt("settings-nav-scroll")
                 .auto_shrink([false, false])
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
                 .show(&mut nav_ui, |ui| {
@@ -308,6 +321,7 @@ pub fn window(ctx: &egui::Context, state: &mut SettingsState, args: &mut Args<'_
 
             let page_width = (right.width() - 80.0).min(740.0);
             let scroll = egui::ScrollArea::vertical()
+                .id_salt("settings-page-scroll")
                 .auto_shrink([false, false])
                 .max_width(740.0)
                 .show(&mut page_ui, |ui| {
@@ -324,13 +338,13 @@ pub fn window(ctx: &egui::Context, state: &mut SettingsState, args: &mut Args<'_
                     match state.tab {
                         Tab::Account => account_page(ui, &theme, args, &mut theme_changed),
                         Tab::Profile => profile_page(ui, &theme, args),
-                        Tab::Privacy => privacy_page(ui, &theme, args),
+                        Tab::Privacy => privacy_page(ui, &theme, state, args),
                         Tab::Apps => apps_page(ui, &theme),
                         Tab::Devices => devices_page(ui, &theme, args),
                         Tab::Appearance => {
                             appearance_page(ui, &theme, state, args, &mut theme_changed, page_width)
                         }
-                        Tab::Voice => voice_page(ui, &theme, args),
+                        Tab::Voice => voice_page(ui, &theme, state, args),
                         Tab::Notifications => notifications_page(ui, &theme, args),
                         Tab::Keybinds => keybinds_page(ui, &theme),
                         Tab::Language => language_page(ui, &theme, args),
@@ -413,14 +427,13 @@ fn account_page(ui: &mut Ui, theme: &Theme, args: &mut Args<'_>, changed: &mut b
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(80.0), Sense::hover());
-                ui.painter()
-                    .circle_filled(rect.center(), 40.0, crate::ui::name_color(&name));
-                ui.painter().text(
-                    rect.center(),
-                    Align2::CENTER_CENTER,
-                    crate::ui::initials(&name),
-                    crate::ui::bold(30.0),
-                    Color32::WHITE,
+                let avatar_url = args.me.and_then(|u| u.avatar_url(128));
+                crate::ui::face(
+                    ui,
+                    rect,
+                    &name,
+                    crate::ui::name_color(&name),
+                    avatar_url.as_deref(),
                 );
                 ui.add_space(14.0);
                 ui.vertical(|ui| {
@@ -476,18 +489,20 @@ fn account_page(ui: &mut Ui, theme: &Theme, args: &mut Args<'_>, changed: &mut b
         ui,
         theme,
         "Запомнить меня",
-        "Токен хранится в %APPDATA%\\Nexus\\prefs.json и подставляется при запуске",
+        if cfg!(target_os = "windows") {
+            "Токен шифруется через Windows DPAPI в prefs.json и подставляется при запуске"
+        } else {
+            "Токен хранится в prefs.json (права 0600) и подставляется при запуске"
+        },
         &mut args.prefs.remember_token,
     );
-    if editors::toggle_row(
+    editors::toggle_row(
         ui,
         theme,
         "Показывать ввод в реальном времени",
-        "Клиент отправляет индикатор набора, как веб-версия",
-        &mut args.prefs.push_to_talk,
-    ) {
-        // not a real setting yet; keep the switch responsive
-    }
+        "Клиент отправляет индикатор набора текста в текущий канал",
+        &mut args.prefs.ui.show_typing,
+    );
 
     ui.add_space(8.0);
     if editors::accent_button(ui, theme, "Выйти из аккаунта", true) {
@@ -516,17 +531,16 @@ fn profile_page(ui: &mut Ui, theme: &Theme, args: &mut Args<'_>) {
         let (banner, _) = ui.allocate_exact_size(Vec2::new(320.0, 60.0), Sense::hover());
         ui.painter()
             .rect_filled(banner, CornerRadius::same(8), theme.palette.accent.0);
-        let avatar = Pos2::new(banner.min.x + 30.0, banner.max.y);
+        let avatar_pos = Pos2::new(banner.min.x + 30.0, banner.max.y);
         ui.painter()
-            .circle_filled(avatar, 26.0, theme.palette.bg_panel.0);
-        ui.painter()
-            .circle_filled(avatar, 22.0, crate::ui::name_color(&name));
-        ui.painter().text(
-            avatar,
-            Align2::CENTER_CENTER,
-            crate::ui::initials(&name),
-            crate::ui::bold(16.0),
-            Color32::WHITE,
+            .circle_filled(avatar_pos, 26.0, theme.palette.bg_panel.0);
+        let avatar_url = args.me.and_then(|u| u.avatar_url(128));
+        crate::ui::face(
+            ui,
+            Rect::from_center_size(avatar_pos, Vec2::splat(44.0)),
+            &name,
+            crate::ui::name_color(&name),
+            avatar_url.as_deref(),
         );
         ui.add_space(34.0);
         ui.horizontal(|ui| {
@@ -550,11 +564,11 @@ fn profile_page(ui: &mut Ui, theme: &Theme, args: &mut Args<'_>) {
     });
 }
 
-fn privacy_page(ui: &mut Ui, theme: &Theme, args: &mut Args<'_>) {
+fn privacy_page(ui: &mut Ui, theme: &Theme, state: &mut SettingsState, args: &mut Args<'_>) {
     editors::note(
         ui,
         theme,
-        "Параметры приватности хранятся на стороне Discord; здесь только состояние текущей сессии.",
+        "Параметры приватности хранятся на стороне Discord; здесь только локальная безопасность клиента.",
     );
     editors::heading(ui, theme, "Локальная безопасность");
     let mut store = args.prefs.remember_token;
@@ -562,7 +576,11 @@ fn privacy_page(ui: &mut Ui, theme: &Theme, args: &mut Args<'_>) {
         ui,
         theme,
         "Хранить токен на диске",
-        "Выключите на общих компьютерах — токен будет жить только до выхода",
+        if cfg!(target_os = "windows") {
+            "На Windows токен шифруется DPAPI; выключите на общих компьютерах"
+        } else {
+            "Выключите на общих компьютерах — токен будет жить только до выхода"
+        },
         &mut store,
     ) {
         args.prefs.remember_token = store;
@@ -571,13 +589,17 @@ fn privacy_page(ui: &mut Ui, theme: &Theme, args: &mut Args<'_>) {
         }
         args.prefs.save();
     }
-    editors::toggle_row(
+    ui.add_space(10.0);
+    editors::heading(ui, theme, "Кэш медиафайлов");
+    editors::note(
         ui,
         theme,
-        "Двухфакторная аутентификация",
-        "Включена на аккаунте — клиент запросит код при входе",
-        &mut args.prefs.onboarded,
+        "Аватары, иконки серверов и картинки из чата кэшируются в %TEMP%\\nexus-avatars (лимит 100 МиБ / 400 файлов).",
     );
+    if editors::plain_button(ui, theme, "Очистить кэш изображений") {
+        crate::ui::images::clear_cache();
+        state.flash("Кэш изображений очищен");
+    }
 }
 
 fn apps_page(ui: &mut Ui, theme: &Theme) {
@@ -695,7 +717,7 @@ fn appearance_page(
         if editors::plain_button(ui, theme, "Открыть папку тем") {
             let dir = crate::theme::theme_dir();
             let _ = std::fs::create_dir_all(&dir);
-            let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+            open_folder(&dir);
         }
         if editors::plain_button(ui, theme, "Перезагрузить с диска") {
             let n = args.themes.reload();
@@ -757,21 +779,25 @@ fn appearance_page(
     }
 }
 
-fn voice_page(ui: &mut Ui, theme: &Theme, args: &mut Args<'_>) {
+fn voice_page(ui: &mut Ui, theme: &Theme, state: &mut SettingsState, args: &mut Args<'_>) {
+    if !state.devices_loaded {
+        state.refresh_devices();
+    }
+    let snap = args.audio.snapshot();
     editors::heading(ui, theme, "Устройства");
-    let inputs = AudioEngine::input_devices();
-    let outputs = AudioEngine::output_devices();
+    let inputs = state.cached_inputs.clone();
+    let outputs = state.cached_outputs.clone();
     let current_in = args
         .prefs
         .input_device
         .clone()
-        .or_else(|| args.engine.mic_name().map(|s| s.to_string()))
+        .or(snap.mic_name)
         .unwrap_or_else(|| "Системный по умолчанию".into());
     let current_out = args
         .prefs
         .output_device
         .clone()
-        .or_else(|| args.engine.speaker_name().map(|s| s.to_string()))
+        .or(snap.speaker_name)
         .unwrap_or_else(|| "Системный по умолчанию".into());
 
     let mut pick_in = current_in.clone();
@@ -820,9 +846,7 @@ fn voice_page(ui: &mut Ui, theme: &Theme, args: &mut Args<'_>) {
             Some(pick_in.clone())
         };
         args.prefs.input_device = chosen.clone();
-        if let Err(e) = args.engine.select_input(chosen) {
-            tracing::warn!(%e, "could not switch input device");
-        }
+        args.audio.select_input(chosen);
     }
 
     let mut pick_out = current_out.clone();
@@ -871,9 +895,13 @@ fn voice_page(ui: &mut Ui, theme: &Theme, args: &mut Args<'_>) {
             Some(pick_out.clone())
         };
         args.prefs.output_device = chosen.clone();
-        if let Err(e) = args.engine.select_output(chosen) {
-            tracing::warn!(%e, "could not switch output device");
-        }
+        args.audio.select_output(chosen);
+    }
+
+    ui.add_space(6.0);
+    if editors::plain_button(ui, theme, "Обновить список устройств") {
+        state.refresh_devices();
+        state.flash("Список устройств обновлён");
     }
 
     ui.add_space(10.0);
@@ -885,8 +913,20 @@ fn voice_page(ui: &mut Ui, theme: &Theme, args: &mut Args<'_>) {
         0.0..=1.5,
         "",
     );
-    if (args.engine.config.volume - args.prefs.volume).abs() > 0.001 {
-        args.engine.set_volume(args.prefs.volume);
+    if (snap.volume - args.prefs.volume).abs() > 0.001 {
+        args.audio.set_volume(args.prefs.volume);
+    }
+
+    let mut ptt = args.prefs.push_to_talk;
+    if editors::toggle_row(
+        ui,
+        theme,
+        "Рация (Push-to-Talk)",
+        "Передавать голос только при удержании Пробела (вне поля ввода)",
+        &mut ptt,
+    ) {
+        args.prefs.push_to_talk = ptt;
+        args.audio.set_ptt(ptt, false);
     }
 
     ui.add_space(8.0);
@@ -897,7 +937,7 @@ fn voice_page(ui: &mut Ui, theme: &Theme, args: &mut Args<'_>) {
         "Полный набор фильтров — на странице «Обработка звука» в разделе NEXUS.",
     );
     if editors::plain_button(ui, theme, "Открыть обработку звука") {
-        // The caller switches the tab through the flash message.
+        state.tab = Tab::ClientAudio;
     }
 }
 
@@ -912,7 +952,7 @@ fn notifications_page(ui: &mut Ui, theme: &Theme, args: &mut Args<'_>) {
         theme,
         "Подсвечивать упоминания",
         "Сообщения с @упоминанием получают цветную подложку",
-        &mut args.prefs.ui.show_reactions,
+        &mut args.prefs.ui.highlight_mentions,
     );
 }
 
@@ -969,6 +1009,7 @@ fn language_page(ui: &mut Ui, theme: &Theme, args: &mut Args<'_>) {
 }
 
 fn advanced_page(ui: &mut Ui, theme: &Theme, args: &mut Args<'_>) {
+    let snap = args.audio.snapshot();
     editors::heading(ui, theme, "Сеть и отладка");
     ui.label(
         RichText::new(format!(
@@ -981,7 +1022,7 @@ fn advanced_page(ui: &mut Ui, theme: &Theme, args: &mut Args<'_>) {
                 ConnectionStatus::Reconnecting { .. } => "переподключение",
                 ConnectionStatus::Closed(_) => "закрыт",
             },
-            args.engine.codec_name()
+            snap.codec_name
         ))
         .size(12.5)
         .color(theme.palette.text_muted.0),
@@ -990,11 +1031,12 @@ fn advanced_page(ui: &mut Ui, theme: &Theme, args: &mut Args<'_>) {
     if editors::plain_button(ui, theme, "Открыть папку конфигурации") {
         let dir = crate::theme::config_dir();
         let _ = std::fs::create_dir_all(&dir);
-        let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+        open_folder(&dir);
     }
 }
 
 fn about_page(ui: &mut Ui, theme: &Theme, args: &mut Args<'_>) {
+    let snap = args.audio.snapshot();
     ui.label(
         RichText::new(format!("Nexus {}", env!("CARGO_PKG_VERSION")))
             .font(crate::ui::bold(18.0))
@@ -1008,19 +1050,33 @@ fn about_page(ui: &mut Ui, theme: &Theme, args: &mut Args<'_>) {
     );
     ui.add_space(14.0);
     editors::heading(ui, theme, "Диагностика");
-    let stats = args.engine.transport_stats();
+    let total_rx = snap.jitter_stats.received + snap.jitter_stats.lost;
+    let loss_pct = if total_rx > 0 {
+        (snap.jitter_stats.lost as f64 / total_rx as f64) * 100.0
+    } else {
+        0.0
+    };
     ui.label(
         RichText::new(format!(
             "Аудиоустройства: {}\nКодек: {}\nПакетов отправлено: {}\nПакетов получено: {}\nПотерь: {:.1}%",
-            if args.engine.is_running() { "открыты" } else { "нет доступа" },
-            args.engine.codec_name(),
-            args.engine.frames_sent(),
-            args.engine.rtp_packets_in(),
-            stats.sent,
+            if snap.is_running { "открыты" } else { "нет доступа" },
+            snap.codec_name,
+            snap.frames_sent,
+            snap.rtp_packets_in,
+            loss_pct,
         ))
         .size(12.5)
         .color(theme.palette.text_muted.0),
     );
+}
+
+fn open_folder(dir: &std::path::Path) {
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("explorer").arg(dir).spawn();
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(dir).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
 }
 
 fn short(s: &str, n: usize) -> String {

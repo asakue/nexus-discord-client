@@ -1,27 +1,36 @@
-//! The conversation: channel header, message rows with reactions and the
-//! rounded composer, all on Discord's measurements.
+//! The conversation: channel header, message rows with inline attachments,
+//! clickable reactions, interactive hover toolbar, and multiline composer.
 
 use crate::chat;
 use crate::theme::Theme;
-use crate::ui::{icons, Icon};
+use crate::ui::{icons, images, Icon};
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2,
+    self, Align2, Color32, CornerRadius, FontId, OpenUrl, Pos2, Rect, RichText, Sense, Stroke, Ui,
+    Vec2,
 };
-use nexus_core::models::{Channel, ChannelKind, Message, User};
+use nexus_core::models::{Channel, ChannelKind, Message, UploadFile, User};
+use nexus_core::Id;
+use std::collections::HashMap;
 
 #[derive(Default)]
 pub struct HeaderAction {
     pub toggle_members: bool,
-    pub focus_search: bool,
+    pub toggle_pins: bool,
+    pub clear_search: bool,
 }
 
-/// Channel header: hash and name, topic, then the tool cluster on the right.
+/// Channel header: channel icon and name, optional topic, inline search box, and tools.
+#[allow(clippy::too_many_arguments)]
 pub fn channel_header(
     ui: &mut Ui,
     theme: &Theme,
     channel: &Channel,
     member_count: u32,
     show_members: bool,
+    show_topic: bool,
+    show_wordmark: bool,
+    search_query: &mut String,
+    focus_search_now: bool,
 ) -> HeaderAction {
     let mut action = HeaderAction::default();
     let m = &theme.metrics;
@@ -31,7 +40,6 @@ pub fn channel_header(
     );
     ui.painter()
         .rect_filled(rect, CornerRadius::ZERO, theme.palette.bg_header.0);
-    // Discord's header shadow: one dark line plus a softer second one.
     ui.painter().rect_filled(
         Rect::from_min_size(
             Pos2::new(rect.min.x, rect.max.y - 1.0),
@@ -41,18 +49,26 @@ pub fn channel_header(
         Color32::from_black_alpha(40),
     );
 
-    let is_voice = matches!(channel.kind(), ChannelKind::Voice | ChannelKind::Stage);
+    let icon = match channel.kind() {
+        ChannelKind::Voice | ChannelKind::Stage => Icon::Speaker,
+        ChannelKind::Dm | ChannelKind::Group => Icon::Friends,
+        _ => Icon::Hash,
+    };
     icons::draw(
         ui.painter(),
         Rect::from_center_size(
             Pos2::new(rect.min.x + 24.0, rect.center().y),
-            Vec2::splat(24.0),
+            Vec2::splat(22.0),
         ),
-        if is_voice { Icon::Speaker } else { Icon::Hash },
+        icon,
         theme.palette.text_faint.0,
     );
+
     let name_font = crate::ui::bold(m.font_heading);
     let name = channel.label();
+    let name_galley =
+        ui.painter()
+            .layout_no_wrap(name.clone(), name_font.clone(), theme.text_strong());
     let name_clip = Rect::from_min_max(
         Pos2::new(rect.min.x + 44.0, rect.min.y),
         Pos2::new((rect.max.x - 420.0).max(rect.min.x + 120.0), rect.max.y),
@@ -64,35 +80,48 @@ pub fn channel_header(
         name_font,
         theme.text_strong(),
     );
-    let name_end = rect.min.x + 44.0 + name.chars().count() as f32 * 8.6;
+    let name_end = (rect.min.x + 44.0 + name_galley.size().x).min(name_clip.max.x);
 
-    if let Some(topic) = channel.topic.as_ref().filter(|t| !t.is_empty()) {
-        let divider = Rect::from_min_size(
-            Pos2::new(name_end + 12.0, rect.center().y - 12.0),
-            Vec2::new(1.0, 24.0),
-        );
-        ui.painter()
-            .rect_filled(divider, CornerRadius::ZERO, theme.overlay(0.1));
-        let text_left = name_end + 24.0;
-        let avail = (rect.max.x - 380.0 - text_left).max(0.0);
-        if avail > 60.0 {
-            let clipped = ui.painter().with_clip_rect(Rect::from_min_size(
-                Pos2::new(text_left, rect.min.y),
-                Vec2::new(avail, rect.height()),
-            ));
-            clipped.text(
-                Pos2::new(text_left, rect.center().y),
-                Align2::LEFT_CENTER,
-                topic,
-                FontId::proportional(14.0),
-                theme.palette.text_faint.0,
+    if show_topic {
+        if let Some(topic) = channel.topic.as_ref().filter(|t| !t.is_empty()) {
+            let divider = Rect::from_min_size(
+                Pos2::new(name_end + 12.0, rect.center().y - 12.0),
+                Vec2::new(1.0, 24.0),
             );
+            ui.painter()
+                .rect_filled(divider, CornerRadius::ZERO, theme.overlay(0.1));
+            let text_left = name_end + 24.0;
+            let avail = (rect.max.x - 420.0 - text_left).max(0.0);
+            if avail > 60.0 {
+                let clipped = ui.painter().with_clip_rect(Rect::from_min_size(
+                    Pos2::new(text_left, rect.min.y),
+                    Vec2::new(avail, rect.height()),
+                ));
+                clipped.text(
+                    Pos2::new(text_left, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    topic,
+                    FontId::proportional(14.0),
+                    theme.palette.text_faint.0,
+                );
+            }
         }
     }
 
     // Tools, laid out from the right edge inwards.
     let mut x = rect.max.x - 8.0;
-    let mut tool = |ui: &mut Ui, icon: Icon, size: f32| -> egui::Response {
+    if show_wordmark {
+        x -= 48.0;
+        ui.painter().text(
+            Pos2::new(x + 24.0, rect.center().y),
+            Align2::CENTER_CENTER,
+            "NEXUS",
+            crate::ui::bold(10.0),
+            theme.palette.accent.alpha(0.75),
+        );
+    }
+
+    let mut tool = |ui: &mut Ui, icon: Icon, size: f32, hint: &str| -> egui::Response {
         x -= size;
         let r = Rect::from_min_size(
             Pos2::new(x, rect.center().y - size * 0.5),
@@ -118,19 +147,15 @@ pub fn channel_header(
             },
         );
         x -= 4.0;
-        resp
+        resp.on_hover_text(hint)
     };
 
-    if tool(ui, Icon::Help, 32.0).clicked() {
-        action.focus_search = false;
+    if tool(ui, Icon::Pin, 32.0, "Закреплённые сообщения").clicked() {
+        action.toggle_pins = true;
     }
-    tool(ui, Icon::Inbox, 32.0);
-    tool(ui, Icon::Pin, 32.0);
-    tool(ui, Icon::Bell, 32.0);
-    tool(ui, Icon::Thread, 32.0);
 
     if member_count > 0 {
-        x -= 8.0;
+        x -= 6.0;
         x -= 52.0;
         let r = Rect::from_min_size(Pos2::new(x, rect.center().y - 15.0), Vec2::new(52.0, 30.0));
         let resp = ui.interact(r, ui.scope_id().with("members"), Sense::click());
@@ -156,40 +181,64 @@ pub fn channel_header(
             crate::ui::bold(13.0),
             color,
         );
-        if resp.clicked() {
+        if resp.on_hover_text("Список участников").clicked() {
             action.toggle_members = true;
         }
     }
 
-    // Search field, 144×28 like the real client.
-    let width = 144.0f32.min((x - rect.min.x - 220.0).max(80.0));
+    // Real interactive search input.
+    let width = 164.0f32.min((x - rect.min.x - 160.0).max(96.0));
     x -= width + 8.0;
-    let r = Rect::from_min_size(Pos2::new(x, rect.center().y - 14.0), Vec2::new(width, 28.0));
-    let resp = ui.interact(r, ui.scope_id().with("search"), Sense::click());
-    ui.painter().rect_filled(
-        r,
-        theme.radius(4.0),
-        if resp.hovered() {
-            theme.floating()
-        } else {
-            theme.palette.bg_input.0
-        },
+    let search_rect =
+        Rect::from_min_size(Pos2::new(x, rect.center().y - 14.0), Vec2::new(width, 28.0));
+    ui.painter()
+        .rect_filled(search_rect, theme.radius(4.0), theme.palette.bg_input.0);
+    let mut search_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(search_rect.shrink2(Vec2::new(6.0, 2.0)))
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
-    ui.painter().text(
-        Pos2::new(r.min.x + 8.0, r.center().y),
-        Align2::LEFT_CENTER,
-        "Поиск",
-        FontId::proportional(14.0),
-        theme.palette.text_faint.0,
+    let edit_resp = search_ui.add(
+        egui::TextEdit::singleline(search_query)
+            .id(egui::Id::unique("channel-search-input"))
+            .hint_text(RichText::new("Поиск").color(theme.palette.text_faint.0))
+            .desired_width((width - 34.0).max(40.0))
+            .frame(egui::Frame::NONE)
+            .text_color(theme.text_strong())
+            .font(FontId::proportional(13.0)),
     );
-    icons::draw(
-        ui.painter(),
-        Rect::from_center_size(Pos2::new(r.max.x - 14.0, r.center().y), Vec2::splat(14.0)),
-        Icon::Search,
-        theme.palette.text_faint.alpha(0.8),
-    );
-    if resp.clicked() {
-        action.focus_search = true;
+    if focus_search_now {
+        edit_resp.request_focus();
+    }
+    if search_query.is_empty() {
+        icons::draw(
+            ui.painter(),
+            Rect::from_center_size(
+                Pos2::new(search_rect.max.x - 14.0, search_rect.center().y),
+                Vec2::splat(14.0),
+            ),
+            Icon::Search,
+            theme.palette.text_faint.alpha(0.8),
+        );
+    } else {
+        let clear_rect = Rect::from_center_size(
+            Pos2::new(search_rect.max.x - 13.0, search_rect.center().y),
+            Vec2::splat(18.0),
+        );
+        let clear_resp = ui.interact(clear_rect, ui.scope_id().with("search-clr"), Sense::click());
+        icons::draw(
+            ui.painter(),
+            clear_rect.shrink(4.0),
+            Icon::Close,
+            if clear_resp.hovered() {
+                theme.text_strong()
+            } else {
+                theme.palette.text_muted.0
+            },
+        );
+        if clear_resp.clicked() {
+            action.clear_search = true;
+        }
     }
 
     action
@@ -226,7 +275,13 @@ fn minutes_between(a: &str, b: &str) -> i64 {
     }
 }
 
-fn reactions(ui: &mut Ui, theme: &Theme, message: &Message, me: Option<&User>) {
+fn reactions(
+    ui: &mut Ui,
+    theme: &Theme,
+    message: &Message,
+    me: Option<&User>,
+    toggled: &mut Option<(Id, String, bool)>,
+) {
     if message.reactions.is_empty() {
         return;
     }
@@ -250,14 +305,48 @@ fn reactions(ui: &mut Ui, theme: &Theme, message: &Message, me: Option<&User>) {
                 .fill(bg)
                 .stroke(Stroke::new(1.0, theme.palette.divider.alpha(0.5)))
                 .corner_radius(theme.radius(8.0));
-            ui.add(button);
+            if ui.add(button).clicked() {
+                if let Some(emoji_name) = reaction.emoji.get("name").and_then(|v| v.as_str()) {
+                    let api_emoji = match reaction.emoji.get("id").and_then(|v| v.as_str()) {
+                        Some(id) => format!("{emoji_name}:{id}"),
+                        None => emoji_name.to_string(),
+                    };
+                    *toggled = Some((message.id, api_emoji, mine));
+                }
+            }
         }
     });
 }
 
-fn attachments(ui: &mut Ui, theme: &Theme, message: &Message) {
+fn attachments(ui: &mut Ui, theme: &Theme, message: &Message, preview_image: &mut Option<String>) {
     for attachment in &message.attachments {
-        ui.add_space(2.0);
+        ui.add_space(4.0);
+        let url = attachment.proxy_url.as_deref().unwrap_or(&attachment.url);
+        if attachment.is_image() && nexus_core::rest::is_allowed_cdn_url(url) {
+            if let Some((tex, nat_size)) = images::texture_with_size(ui.ctx(), url) {
+                let max_w = ui.available_width().min(380.0);
+                let max_h = 260.0;
+                let scale = (max_w / nat_size.x.max(1.0))
+                    .min(max_h / nat_size.y.max(1.0))
+                    .min(1.0);
+                let draw_size = nat_size * scale;
+                let (rect, resp) = ui.allocate_exact_size(draw_size, Sense::click());
+                ui.put(
+                    rect,
+                    egui::Image::new(&tex)
+                        .corner_radius(CornerRadius::same(theme.metrics.radius_small as u8))
+                        .fit_to_exact_size(draw_size),
+                );
+                if resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ZoomIn);
+                }
+                if resp.clicked() {
+                    *preview_image = Some(attachment.url.clone());
+                }
+                continue;
+            }
+        }
+
         let name = if attachment.filename.is_empty() {
             "вложение"
         } else {
@@ -268,7 +357,7 @@ fn attachments(ui: &mut Ui, theme: &Theme, message: &Message) {
         } else {
             name.to_string()
         };
-        let (rect, _) = ui.allocate_exact_size(
+        let (rect, resp) = ui.allocate_exact_size(
             Vec2::new(ui.available_width().min(420.0), 22.0),
             Sense::click(),
         );
@@ -288,22 +377,63 @@ fn attachments(ui: &mut Ui, theme: &Theme, message: &Message) {
             FontId::proportional(14.0),
             theme.palette.link.0,
         );
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() && attachment.url.starts_with("https://") {
+            ui.ctx().open_url(OpenUrl::new_tab(&attachment.url));
+        }
     }
+
     for embed in &message.embeds {
-        let title = embed.title.clone().unwrap_or_else(|| "embed".into());
-        egui::Frame::NONE
+        ui.add_space(4.0);
+        let accent = embed
+            .color
+            .map(|c| {
+                Color32::from_rgb(
+                    ((c >> 16) & 0xff) as u8,
+                    ((c >> 8) & 0xff) as u8,
+                    (c & 0xff) as u8,
+                )
+            })
+            .unwrap_or(theme.palette.accent.0);
+
+        let frame_resp = egui::Frame::NONE
             .fill(theme.palette.bg_sidebar.0)
             .corner_radius(theme.radius(4.0))
-            .inner_margin(egui::Margin::symmetric(10, 8))
+            .inner_margin(egui::Margin {
+                left: 14,
+                right: 10,
+                top: 8,
+                bottom: 8,
+            })
             .stroke(Stroke::new(1.0, theme.overlay(0.06)))
             .show(ui, |ui| {
                 ui.set_max_width(420.0);
-                ui.label(
-                    RichText::new(title)
-                        .size(14.0)
-                        .strong()
-                        .color(theme.text_strong()),
-                );
+                if let Some(title) = &embed.title {
+                    let resp = ui.add(
+                        egui::Label::new(RichText::new(title).size(14.0).strong().color(
+                            if embed.url.is_some() {
+                                theme.palette.link.0
+                            } else {
+                                theme.text_strong()
+                            },
+                        ))
+                        .sense(if embed.url.is_some() {
+                            Sense::click()
+                        } else {
+                            Sense::hover()
+                        }),
+                    );
+                    if let Some(url) = &embed.url {
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if resp.clicked() && url.starts_with("https://") {
+                            ui.ctx().open_url(OpenUrl::new_tab(url));
+                        }
+                    }
+                }
                 if let Some(desc) = &embed.description {
                     ui.label(
                         RichText::new(desc)
@@ -311,7 +441,49 @@ fn attachments(ui: &mut Ui, theme: &Theme, message: &Message) {
                             .color(theme.palette.text_muted.0),
                     );
                 }
-            });
+                for field in &embed.fields {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(&field.name)
+                            .size(12.5)
+                            .strong()
+                            .color(theme.text_strong()),
+                    );
+                    ui.label(
+                        RichText::new(&field.value)
+                            .size(12.5)
+                            .color(theme.palette.text_muted.0),
+                    );
+                }
+                if let Some(footer_text) = embed
+                    .footer
+                    .as_ref()
+                    .and_then(|f| f.get("text"))
+                    .and_then(|v| v.as_str())
+                {
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(footer_text)
+                            .size(11.0)
+                            .color(theme.palette.text_faint.0),
+                    );
+                }
+            })
+            .response;
+        let bar = Rect::from_min_size(
+            frame_resp.rect.min,
+            Vec2::new(4.0, frame_resp.rect.height()),
+        );
+        ui.painter().rect_filled(
+            bar,
+            CornerRadius {
+                nw: 4,
+                sw: 4,
+                ne: 0,
+                se: 0,
+            },
+            accent,
+        );
     }
 }
 
@@ -324,12 +496,24 @@ fn human_size(bytes: u64) -> String {
     }
 }
 
-/// Hover toolbar: add reaction, reply, more — floated over the row's top-right.
-fn hover_toolbar(ui: &mut Ui, theme: &Theme, rect: Rect) {
+const QUICK_REACTIONS: &[&str] = &["👍", "❤️", "😂", "🔥", "👀", "🎉", "✅", "😢"];
+
+/// Hover toolbar: add reaction, reply, edit (own), delete (own), copy text.
+#[allow(clippy::too_many_arguments)]
+fn hover_toolbar(
+    ui: &mut Ui,
+    theme: &Theme,
+    rect: Rect,
+    message: &Message,
+    is_own: bool,
+    reaction_picker_for: &mut Option<Id>,
+    action: &mut MessagesAction,
+) {
+    let btn_count = if is_own { 5 } else { 3 };
     let height = 32.0;
-    let width = 3.0 * 32.0 + 8.0;
+    let width = btn_count as f32 * 30.0 + 8.0;
     let bar = Rect::from_min_size(
-        Pos2::new(rect.max.x - width, rect.min.y + 2.0),
+        Pos2::new(rect.max.x - width - 8.0, rect.min.y - 4.0),
         Vec2::new(width, height),
     );
     let painter = ui.painter();
@@ -340,16 +524,63 @@ fn hover_toolbar(ui: &mut Ui, theme: &Theme, rect: Rect) {
         Stroke::new(1.0, Color32::from_black_alpha(60)),
         egui::StrokeKind::Inside,
     );
-    for (i, icon) in [Icon::AddReaction, Icon::Reply, Icon::More]
-        .iter()
-        .enumerate()
-    {
+
+    let mut idx = 0usize;
+    let mut btn = |icon: Icon, tip: &str, danger: bool| -> bool {
         let r = Rect::from_min_size(
-            Pos2::new(bar.min.x + 4.0 + i as f32 * 32.0, bar.min.y + 2.0),
+            Pos2::new(bar.min.x + 4.0 + idx as f32 * 30.0, bar.min.y + 2.0),
             Vec2::splat(28.0),
         );
-        icons::draw(painter, r.shrink(6.0), *icon, theme.palette.text_muted.0);
+        idx += 1;
+        let resp = ui.interact(
+            r,
+            ui.scope_id().with("htb").with(message.id.0).with(idx),
+            Sense::click(),
+        );
+        if resp.hovered() {
+            ui.painter()
+                .rect_filled(r, theme.radius(4.0), theme.overlay(0.08));
+        }
+        let color = if danger && resp.hovered() {
+            theme.palette.danger.0
+        } else if resp.hovered() {
+            theme.text_strong()
+        } else {
+            theme.palette.text_muted.0
+        };
+        icons::draw(ui.painter(), r.shrink(6.0), icon, color);
+        resp.on_hover_text(tip).clicked()
+    };
+
+    if btn(Icon::AddReaction, "Добавить реакцию", false) {
+        if *reaction_picker_for == Some(message.id) {
+            *reaction_picker_for = None;
+        } else {
+            *reaction_picker_for = Some(message.id);
+        }
     }
+    if btn(Icon::Reply, "Ответить", false) {
+        action.reply = Some(message.clone());
+    }
+    if is_own && btn(Icon::Thread, "Редактировать", false) {
+        action.edit = Some(message.clone());
+    }
+    if is_own && btn(Icon::Close, "Удалить сообщение", true) {
+        action.delete = Some(message.id);
+    }
+    if btn(Icon::More, "Копировать текст", false) {
+        ui.ctx().copy_text(message.content.clone());
+    }
+}
+
+#[derive(Default)]
+pub struct MessagesAction {
+    pub reply: Option<Message>,
+    pub edit: Option<Message>,
+    pub delete: Option<Id>,
+    pub toggle_reaction: Option<(Id, String, bool)>,
+    pub preview_image: Option<String>,
+    pub load_more: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -359,21 +590,34 @@ fn message_row(
     message: &Message,
     grouped: bool,
     me: Option<&User>,
-    reply_clicked: &mut Option<Message>,
+    channel_names: &HashMap<Id, String>,
+    action: &mut MessagesAction,
+    reaction_picker_for: &mut Option<Id>,
     show_avatars: bool,
     show_timestamps: bool,
     show_toolbar: bool,
+    show_reactions: bool,
+    highlight_mentions: bool,
+    clock_24h: bool,
 ) {
     let m = &theme.metrics;
     let full_width = ui.available_width();
     let start = ui.cursor().min;
     let gutter = 72.0;
+    let is_own = me.map(|u| u.id == message.author.id).unwrap_or(false);
+    let mentions_me = highlight_mentions
+        && me
+            .map(|u| {
+                message.mentions.iter().any(|x| x.id == u.id)
+                    || message.content.contains(&format!("<@{}>", u.id.0))
+            })
+            .unwrap_or(false);
 
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         if !grouped && show_avatars {
-            let (rect, resp) =
-                ui.allocate_exact_size(Vec2::new(gutter, m.avatar_message), Sense::click());
+            let (rect, _) =
+                ui.allocate_exact_size(Vec2::new(gutter, m.avatar_message), Sense::hover());
             let center = Pos2::new(rect.min.x + 16.0 + m.avatar_message * 0.5, rect.center().y);
             let color = chat::user_color(theme, &message.author);
             let avatar = message.author.avatar_url(96);
@@ -384,13 +628,9 @@ fn message_row(
                 color,
                 avatar.as_deref(),
             );
-            if resp.clicked() {
-                *reply_clicked = Some(message.clone());
-            }
         } else {
             let w = if show_avatars { gutter } else { 16.0 };
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
-            let _ = rect;
+            let _ = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
         }
 
         ui.vertical(|ui| {
@@ -418,7 +658,7 @@ fn message_row(
                     }
                     if show_timestamps {
                         ui.label(
-                            RichText::new(chat::format_time(&message.timestamp))
+                            RichText::new(chat::format_time_fmt(&message.timestamp, clock_24h))
                                 .size(12.0)
                                 .color(theme.palette.text_faint.0),
                         );
@@ -450,16 +690,52 @@ fn message_row(
                 });
             }
             if !message.content.is_empty() {
-                chat::render_content(ui, theme, &message.content);
+                chat::render_content(
+                    ui,
+                    theme,
+                    &message.content,
+                    &message.mentions,
+                    channel_names,
+                );
             }
-            attachments(ui, theme, message);
-            reactions(ui, theme, message, me);
+            attachments(ui, theme, message, &mut action.preview_image);
+            if show_reactions {
+                reactions(ui, theme, message, me, &mut action.toggle_reaction);
+            }
             if message.edited_timestamp.is_some() {
                 ui.label(
                     RichText::new("(изменено)")
                         .size(11.0)
                         .color(theme.palette.text_faint.alpha(0.8)),
                 );
+            }
+
+            if *reaction_picker_for == Some(message.id) {
+                ui.add_space(4.0);
+                egui::Frame::NONE
+                    .fill(theme.floating())
+                    .stroke(Stroke::new(1.0, theme.palette.border.0))
+                    .corner_radius(theme.radius(6.0))
+                    .inner_margin(egui::Margin::symmetric(6, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            for emoji in QUICK_REACTIONS {
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new(*emoji).size(15.0))
+                                            .fill(Color32::TRANSPARENT)
+                                            .stroke(Stroke::NONE),
+                                    )
+                                    .clicked()
+                                {
+                                    action.toggle_reaction =
+                                        Some((message.id, (*emoji).to_string(), false));
+                                    *reaction_picker_for = None;
+                                }
+                            }
+                        });
+                    });
             }
         });
     });
@@ -468,6 +744,18 @@ fn message_row(
         Pos2::new(start.x, start.y),
         Pos2::new(start.x + full_width, ui.cursor().min.y),
     );
+    if mentions_me {
+        ui.painter().rect_filled(
+            rect,
+            CornerRadius::ZERO,
+            theme.palette.mention_bg.alpha(0.28),
+        );
+        ui.painter().rect_filled(
+            Rect::from_min_size(rect.min, Vec2::new(2.5, rect.height())),
+            CornerRadius::ZERO,
+            theme.palette.warning.0,
+        );
+    }
     if ui.rect_contains_pointer(rect) {
         ui.painter().rect_filled(
             rect,
@@ -479,16 +767,18 @@ fn message_row(
             },
         );
         if show_toolbar {
-            hover_toolbar(ui, theme, rect);
+            hover_toolbar(
+                ui,
+                theme,
+                rect,
+                message,
+                is_own,
+                reaction_picker_for,
+                action,
+            );
         }
     }
     ui.add_space(m.message_gap.max(2.0));
-}
-
-#[derive(Default)]
-pub struct MessagesAction {
-    pub reply: Option<Message>,
-    pub load_more: bool,
 }
 
 /// The scrolling message list with day dividers, grouping and typing state.
@@ -498,22 +788,28 @@ pub fn messages(
     theme: &Theme,
     me: Option<&User>,
     messages: &[Message],
+    channel_names: &HashMap<Id, String>,
     typing: &[(String, std::time::Instant)],
+    reaction_picker_for: &mut Option<Id>,
     grow: bool,
     show_avatars: bool,
     show_timestamps: bool,
     show_toolbar: bool,
+    show_reactions: bool,
+    highlight_mentions: bool,
+    clock_24h: bool,
+    is_filtered: bool,
 ) -> MessagesAction {
     let mut action = MessagesAction::default();
     let padding = theme.metrics.padding_chat;
 
     egui::ScrollArea::vertical()
         .auto_shrink([false, false])
-        .stick_to_bottom(grow)
+        .stick_to_bottom(grow && !is_filtered)
         .id_salt("nexus-messages")
         .show(ui, |ui| {
             ui.add_space(8.0);
-            if !messages.is_empty() {
+            if !messages.is_empty() && !is_filtered {
                 ui.horizontal(|ui| {
                     ui.add_space(padding);
                     if ui
@@ -553,7 +849,6 @@ pub fn messages(
                             && minutes_between(&p.timestamp, &message.timestamp) < 5
                     })
                     .unwrap_or(false);
-                // Discord insets message rows by 16 px on both sides.
                 ui.horizontal(|ui| {
                     ui.add_space(padding);
                     ui.vertical(|ui| {
@@ -563,17 +858,22 @@ pub fn messages(
                             message,
                             grouped,
                             me,
-                            &mut action.reply,
+                            channel_names,
+                            &mut action,
+                            reaction_picker_for,
                             show_avatars,
                             show_timestamps,
                             show_toolbar,
+                            show_reactions,
+                            highlight_mentions,
+                            clock_24h,
                         );
                     });
                 });
                 previous = Some(message);
             }
 
-            if !typing.is_empty() {
+            if !typing.is_empty() && !is_filtered {
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
                     ui.add_space(padding);
@@ -640,21 +940,64 @@ pub struct ComposerAction {
     pub send: bool,
     pub typing: bool,
     pub cancel_reply: bool,
+    pub cancel_edit: bool,
+    pub attach_files: bool,
+    pub remove_file: Option<usize>,
+    pub toggle_emoji_picker: bool,
 }
 
-/// Discord's rounded composer: plus button, hint text and the tool row.
+const COMPOSER_EMOJIS: &[&str] = &[
+    "😀", "😂", "🥹", "😍", "🤔", "😎", "😭", "👍", "👎", "❤️", "🔥", "🎉", "👀", "✅", "❌", "🚀",
+];
+
+/// Multiline rounded composer: attachments, reply/edit banner, emoji picker, Enter to send.
+#[allow(clippy::too_many_arguments)]
 pub fn composer(
     ui: &mut Ui,
     theme: &Theme,
     text: &mut String,
-    channel: &str,
+    placeholder: &str,
     reply: Option<&Message>,
+    editing: Option<&Message>,
+    pending_files: &[UploadFile],
+    emoji_picker_open: &mut bool,
 ) -> ComposerAction {
     let mut action = ComposerAction::default();
     let m = &theme.metrics;
     let padding = m.padding_chat;
 
-    if let Some(reply) = reply {
+    if let Some(editing) = editing {
+        ui.horizontal(|ui| {
+            ui.add_space(padding);
+            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.label(
+                RichText::new("Редактирование сообщения")
+                    .size(12.0)
+                    .color(theme.palette.accent.0),
+            );
+            let preview: String = editing.content.chars().take(50).collect();
+            ui.label(
+                RichText::new(preview)
+                    .size(12.0)
+                    .color(theme.palette.text_faint.0),
+            );
+            if ui
+                .add(
+                    egui::Button::new(
+                        RichText::new("Отменить")
+                            .size(11.0)
+                            .color(theme.palette.text_muted.0),
+                    )
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::NONE),
+                )
+                .clicked()
+            {
+                action.cancel_edit = true;
+            }
+        });
+        ui.add_space(2.0);
+    } else if let Some(reply) = reply {
         ui.horizontal(|ui| {
             ui.add_space(padding);
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -687,7 +1030,50 @@ pub fn composer(
         ui.add_space(2.0);
     }
 
-    let (outer, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 44.0), Sense::hover());
+    if !pending_files.is_empty() {
+        ui.horizontal_wrapped(|ui| {
+            ui.add_space(padding);
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (idx, file) in pending_files.iter().enumerate() {
+                egui::Frame::NONE
+                    .fill(theme.palette.bg_elevated.0)
+                    .stroke(Stroke::new(1.0, theme.palette.border.0))
+                    .corner_radius(theme.radius(6.0))
+                    .inner_margin(egui::Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} ({})",
+                                    file.filename,
+                                    human_size(file.bytes.len() as u64)
+                                ))
+                                .size(11.5)
+                                .color(theme.palette.text.0),
+                            );
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("×").size(13.0).color(theme.palette.danger.0),
+                                    )
+                                    .fill(Color32::TRANSPARENT)
+                                    .stroke(Stroke::NONE),
+                                )
+                                .clicked()
+                            {
+                                action.remove_file = Some(idx);
+                            }
+                        });
+                    });
+            }
+        });
+        ui.add_space(4.0);
+    }
+
+    let lines = text.lines().count().clamp(1, 5);
+    let box_h = 44.0 + (lines - 1) as f32 * 18.0;
+
+    let (outer, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), box_h), Sense::hover());
     let rect = Rect::from_min_max(
         Pos2::new(outer.min.x + padding, outer.min.y),
         Pos2::new(
@@ -701,7 +1087,7 @@ pub fn composer(
         theme.palette.bg_composer.0,
     );
 
-    // Plus button, 24 px disc with a dark glyph.
+    // Plus button (attach files).
     let plus_center = Pos2::new(rect.min.x + 16.0 + 12.0, rect.center().y);
     let plus_rect = Rect::from_center_size(plus_center, Vec2::splat(28.0));
     let plus_resp = ui.interact(
@@ -724,30 +1110,81 @@ pub fn composer(
         Icon::Plus,
         theme.palette.bg_composer.0,
     );
+    if plus_resp.on_hover_text("Прикрепить файл").clicked() {
+        action.attach_files = true;
+    }
 
-    // Right-hand tools: emoji, sticker, GIF, gift.
+    // Right-hand tools: emoji picker + visual buttons.
     let mut x = rect.max.x - 12.0;
     for icon in [Icon::Smile, Icon::Sticker, Icon::Gif, Icon::Gift] {
         x -= 24.0;
         let r = Rect::from_min_size(Pos2::new(x, rect.center().y - 12.0), Vec2::splat(24.0));
         let resp = ui.interact(r, ui.scope_id().with(icon as u8), Sense::click());
+        let active = icon == Icon::Smile && *emoji_picker_open;
         icons::draw(
             ui.painter(),
             r,
             icon,
-            if resp.hovered() {
+            if resp.hovered() || active {
                 theme.text_strong()
             } else {
                 theme.palette.text_muted.0
             },
         );
+        if icon == Icon::Smile && resp.on_hover_text("Эмодзи").clicked() {
+            *emoji_picker_open = !*emoji_picker_open;
+            action.toggle_emoji_picker = true;
+        }
         x -= 6.0;
     }
 
+    if *emoji_picker_open {
+        let picker_w = 236.0;
+        let picker_rect = Rect::from_min_size(
+            Pos2::new((rect.max.x - picker_w).max(rect.min.x), rect.min.y - 76.0),
+            Vec2::new(picker_w, 70.0),
+        );
+        egui::Area::new(egui::Id::unique("composer-emoji-popup"))
+            .fixed_pos(picker_rect.min)
+            .order(egui::Order::Foreground)
+            .show(ui.ctx(), |ui| {
+                egui::Frame::NONE
+                    .fill(theme.floating())
+                    .stroke(Stroke::new(1.0, theme.palette.border.0))
+                    .corner_radius(theme.radius(8.0))
+                    .inner_margin(egui::Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_max_width(picker_w - 16.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+                            for emoji in COMPOSER_EMOJIS {
+                                if ui
+                                    .add(
+                                        egui::Button::new(RichText::new(*emoji).size(16.0))
+                                            .fill(Color32::TRANSPARENT)
+                                            .stroke(Stroke::NONE),
+                                    )
+                                    .clicked()
+                                {
+                                    text.push_str(emoji);
+                                    *emoji_picker_open = false;
+                                }
+                            }
+                        });
+                    });
+            });
+    }
+
+    // Intercept unmodified Enter before TextEdit::multiline inserts a newline.
+    let edit_id = egui::Id::unique("nexus-composer-input");
+    let has_focus = ui.ctx().memory(|m| m.has_focus(edit_id));
+    let send_enter =
+        has_focus && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+
     let edit_left = plus_rect.max.x + 8.0;
     let edit_rect = Rect::from_min_max(
-        Pos2::new(edit_left, rect.min.y + 2.0),
-        Pos2::new((x + 2.0).max(edit_left + 60.0), rect.max.y - 2.0),
+        Pos2::new(edit_left, rect.min.y + 8.0),
+        Pos2::new((x + 2.0).max(edit_left + 60.0), rect.max.y - 6.0),
     );
     let mut edit_ui = ui.new_child(
         egui::UiBuilder::new()
@@ -755,11 +1192,10 @@ pub fn composer(
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     let response = edit_ui.add(
-        egui::TextEdit::singleline(text)
-            .hint_text(
-                RichText::new(format!("Написать в {channel}"))
-                    .color(theme.palette.text_faint.alpha(0.9)),
-            )
+        egui::TextEdit::multiline(text)
+            .id(edit_id)
+            .desired_rows(lines)
+            .hint_text(RichText::new(placeholder).color(theme.palette.text_faint.alpha(0.9)))
             .desired_width(f32::INFINITY)
             .frame(egui::Frame::NONE)
             .text_color(theme.text_strong())
@@ -768,7 +1204,7 @@ pub fn composer(
     if response.changed() {
         action.typing = true;
     }
-    if response.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift) {
+    if send_enter {
         action.send = true;
     }
 
@@ -784,7 +1220,7 @@ pub fn composer(
         ui.painter().text(
             center,
             Align2::CENTER_CENTER,
-            format!("{}", 2000 - len),
+            format!("{}", 2000i32 - len as i32),
             FontId::proportional(9.0),
             if frac > 0.9 {
                 theme.palette.danger.0

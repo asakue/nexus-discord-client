@@ -154,6 +154,7 @@ async fn run(
                 warn!(%reason, "reconnecting");
                 session.session_id = None;
                 session.seq = None;
+                session.resume_url = None;
                 attempt += 1;
                 let _ = events.send(Event::Status(ConnectionStatus::Reconnecting {
                     attempt,
@@ -167,6 +168,11 @@ async fn run(
             }
             Err(e) => {
                 attempt += 1;
+                if attempt >= 3 {
+                    session.session_id = None;
+                    session.seq = None;
+                    session.resume_url = None;
+                }
                 let reason = e.to_string();
                 warn!(%reason, "gateway session error");
                 let _ = events.send(Event::Status(ConnectionStatus::Reconnecting {
@@ -296,13 +302,11 @@ async fn run_session(
         write.send(WsMsg::Text(payload.to_string())).await?;
     }
 
-    // --- jitter the first heartbeat -------------------------------------
-    let jitter = rand::random::<f64>() * heartbeat_interval as f64;
-    tokio::time::sleep(Duration::from_millis(jitter as u64)).await;
-
-    let mut ticker = tokio::time::interval(Duration::from_millis(heartbeat_interval));
+    // --- schedule jittered first heartbeat without blocking select! ---
+    let jitter = (rand::random::<f64>() * heartbeat_interval as f64) as u64;
+    let first_hb = tokio::time::Instant::now() + Duration::from_millis(jitter.max(50));
+    let mut ticker = tokio::time::interval_at(first_hb, Duration::from_millis(heartbeat_interval));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    ticker.tick().await;
     let mut awaiting_ack = false;
 
     loop {
@@ -371,8 +375,13 @@ async fn run_session(
                     Err(e) => return Ok(Disposition::Resume(e.to_string())),
                 };
                 let Some(text) = frame_text(&frame) else {
-                    if matches!(frame, WsMsg::Close(_)) {
-                        return Ok(Disposition::Resume("close frame".into()));
+                    if let WsMsg::Close(close) = frame {
+                        let code = close.as_ref().map(|c| u16::from(c.code));
+                        let reason = close
+                            .as_ref()
+                            .map(|c| c.reason.to_string())
+                            .unwrap_or_default();
+                        return Ok(classify_close_code(code, &reason));
                     }
                     continue;
                 };
@@ -413,7 +422,6 @@ async fn run_session(
                         // Server-requested heartbeat.
                         let payload = json!({ "op": 1, "d": session.seq });
                         write.send(WsMsg::Text(payload.to_string())).await?;
-                        awaiting_ack = true;
                     }
                     7 => return Ok(Disposition::Reconnect("server requested reconnect".into())),
                     9 => {
@@ -430,6 +438,19 @@ async fn run_session(
                 }
             }
         }
+    }
+}
+
+fn classify_close_code(code: Option<u16>, reason: &str) -> Disposition {
+    let detail = if reason.is_empty() {
+        format!("close code {code:?}")
+    } else {
+        format!("close code {code:?}: {reason}")
+    };
+    match code {
+        Some(4004 | 4010 | 4011 | 4012 | 4013 | 4014) => Disposition::Fatal(detail),
+        Some(4007 | 4009) => Disposition::Reconnect(detail),
+        _ => Disposition::Resume(detail),
     }
 }
 
@@ -480,7 +501,7 @@ fn translate(name: &str, data: &Value) -> Option<Event> {
             Event::ChannelDelete(id)
         }
         "MESSAGE_CREATE" => Event::MessageCreate(de!(models::Message)),
-        "MESSAGE_UPDATE" => Event::MessageUpdate(de!(models::Message)),
+        "MESSAGE_UPDATE" => Event::MessageUpdate(de!(models::PartialMessage)),
         "MESSAGE_DELETE" => {
             let id = data
                 .get("id")
@@ -496,6 +517,9 @@ fn translate(name: &str, data: &Value) -> Option<Event> {
                 .ok()?;
             Event::MessageDelete { id, channel_id }
         }
+        "MESSAGE_REACTION_ADD" => Event::MessageReactionAdd(de!(models::ReactionEvent)),
+        "MESSAGE_REACTION_REMOVE" => Event::MessageReactionRemove(de!(models::ReactionEvent)),
+        "PRESENCE_UPDATE" => Event::PresenceUpdate(de!(models::PresenceUpdate)),
         "TYPING_START" => Event::TypingStart(de!(models::TypingStart)),
         "VOICE_STATE_UPDATE" => Event::VoiceStateUpdate(de!(models::VoiceState)),
         "VOICE_SERVER_UPDATE" => Event::VoiceServerUpdate(de!(models::VoiceServerUpdate)),
@@ -578,5 +602,63 @@ mod tests {
         )
         .await;
         assert!(waited.is_err(), "nothing queued means nothing returns yet");
+    }
+
+    #[test]
+    fn classifies_gateway_close_codes() {
+        assert!(matches!(
+            classify_close_code(Some(4004), "bad token"),
+            Disposition::Fatal(_)
+        ));
+        assert!(matches!(
+            classify_close_code(Some(4014), "disallowed intent"),
+            Disposition::Fatal(_)
+        ));
+        assert!(matches!(
+            classify_close_code(Some(4007), "invalid seq"),
+            Disposition::Reconnect(_)
+        ));
+        assert!(matches!(
+            classify_close_code(Some(4009), "timed out"),
+            Disposition::Reconnect(_)
+        ));
+        assert!(matches!(
+            classify_close_code(Some(1001), "going away"),
+            Disposition::Resume(_)
+        ));
+        assert!(matches!(
+            classify_close_code(None, ""),
+            Disposition::Resume(_)
+        ));
+    }
+
+    #[test]
+    fn translates_partial_message_update_and_presence() {
+        let partial = json!({
+            "id": "10",
+            "channel_id": "20",
+            "embeds": [{"title": "link preview"}]
+        });
+        match translate("MESSAGE_UPDATE", &partial) {
+            Some(Event::MessageUpdate(u)) => {
+                assert_eq!(u.id, Id(10));
+                assert!(u.content.is_none());
+                assert_eq!(u.embeds.unwrap().len(), 1);
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let presence = json!({
+            "user": {"id": "42"},
+            "guild_id": "99",
+            "status": "dnd"
+        });
+        match translate("PRESENCE_UPDATE", &presence) {
+            Some(Event::PresenceUpdate(p)) => {
+                assert_eq!(p.user.id, Id(42));
+                assert_eq!(p.status, "dnd");
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 }

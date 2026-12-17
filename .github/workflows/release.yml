@@ -1,0 +1,60 @@
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --bin nexus
+      - name: Self-test release binary
+        run: .\target\release\nexus.exe --version
+      - name: Package release assets
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag }}"
+          New-Item -ItemType Directory -Force target\release-dist\pkg | Out-Null
+          $exe = "target\release-dist\nexus-$tag-windows-x86_64.exe"
+          $zip = "target\release-dist\nexus-$tag-windows-x86_64.zip"
+          Copy-Item target\release\nexus.exe $exe -Force
+          Copy-Item target\release\nexus.exe target\release-dist\pkg\nexus.exe -Force
+          Copy-Item README.md target\release-dist\pkg\README.md -Force
+          Copy-Item LICENSE target\release-dist\pkg\LICENSE -Force
+          Copy-Item examples\theme-ultraviolet.toml target\release-dist\pkg\theme-ultraviolet.toml -Force
+          Compress-Archive -Path target\release-dist\pkg\* -DestinationPath $zip -Force
+          $h1 = (Get-FileHash $exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          $h2 = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          @(
+            "$h1  nexus-$tag-windows-x86_64.exe"
+            "$h2  nexus-$tag-windows-x86_64.zip"
+          ) | Set-Content -Encoding ascii target\release-dist\SHA256SUMS.txt
+      - name: Upload to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag }}"
+          $files = @(
+            "target\release-dist\nexus-$tag-windows-x86_64.exe",
+            "target\release-dist\nexus-$tag-windows-x86_64.zip",
+            "target\release-dist\SHA256SUMS.txt"
+          )
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag @files --clobber
+          } else {
+            gh release create $tag @files --title "Nexus $tag" --generate-notes
+          }

@@ -1,8 +1,10 @@
-//! RTP framing and Discord's XSalsa20-Poly1305 packet encryption.
+//! RTP framing and Discord's packet encryption (AEAD XChaCha20-Poly1305 rtpsize and XSalsa20-Poly1305).
 
 use crate::{AudioError, Result};
+use chacha20poly1305::aead::{Aead as ChaChaAead, KeyInit as ChaChaKeyInit, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use rand::RngCore;
 use xsalsa20poly1305::aead::generic_array::GenericArray;
-use xsalsa20poly1305::aead::{Aead, KeyInit};
 use xsalsa20poly1305::XSalsa20Poly1305;
 
 pub const RTP_HEADER_SIZE: usize = 12;
@@ -13,6 +15,8 @@ pub const EXT_PROFILE: [u8; 2] = [0xBE, 0xDE];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CryptoMode {
+    /// Modern Discord DAVE/non-DAVE transport: AEAD XChaCha20-Poly1305 with unencrypted RTP header AAD.
+    AeadXChaCha20Poly1305Rtpsize,
     /// Nonce = 12 byte RTP header + 12 zero bytes.
     Normal,
     /// Nonce = 4 byte little-endian counter appended to the packet.
@@ -85,17 +89,17 @@ pub fn build_header(seq: u16, timestamp: u32, ssrc: u32, audio_level: Option<u8>
         // Profile, then length in 32-bit words.
         header.extend_from_slice(&EXT_PROFILE);
         header.extend_from_slice(&1u16.to_be_bytes());
-        // -level as a signed byte in the high octet, then three reserved bytes.
-        let v = (-(level as i8)).min(0);
-        header.extend_from_slice(&[(v as u8), 0, 0, 0]);
+        // RFC 6464 one-byte header: ID=1, len=0 (1 byte payload), -dBov in 0..=127.
+        header.extend_from_slice(&[0x10u8, level.min(127), 0, 0]);
     }
     header
 }
 
 pub struct VoiceCrypto {
     cipher: XSalsa20Poly1305,
+    xchacha: XChaCha20Poly1305,
     mode: CryptoMode,
-    /// Rolling counter for `Lite` mode.
+    /// Rolling counter for `Lite` and `AeadXChaCha20Poly1305Rtpsize` modes.
     counter: u32,
 }
 
@@ -103,6 +107,7 @@ impl VoiceCrypto {
     pub fn new(key: &[u8; 32], mode: CryptoMode) -> Self {
         VoiceCrypto {
             cipher: XSalsa20Poly1305::new(GenericArray::from_slice(key)),
+            xchacha: XChaCha20Poly1305::new(chacha20poly1305::Key::from_slice(key)),
             mode,
             counter: 0,
         }
@@ -115,6 +120,12 @@ impl VoiceCrypto {
     fn nonce_for_send(&mut self, header: &[u8]) -> ([u8; 24], Option<Vec<u8>>) {
         let mut nonce = [0u8; 24];
         match self.mode {
+            CryptoMode::AeadXChaCha20Poly1305Rtpsize => {
+                self.counter = self.counter.wrapping_add(1);
+                let ctr = self.counter.to_be_bytes();
+                nonce[..4].copy_from_slice(&ctr);
+                (nonce, Some(ctr.to_vec()))
+            }
             CryptoMode::Normal | CryptoMode::Plain => {
                 let n = header.len().min(12);
                 nonce[..n].copy_from_slice(&header[..n]);
@@ -127,14 +138,7 @@ impl VoiceCrypto {
             }
             CryptoMode::Suffix => {
                 let mut rnd = [0u8; 24];
-                for (i, b) in rnd.iter_mut().enumerate() {
-                    *b = (self
-                        .counter
-                        .wrapping_mul(2_654_435_761)
-                        .wrapping_add(i as u32)
-                        >> 7) as u8;
-                }
-                self.counter = self.counter.wrapping_add(1);
+                rand::rngs::OsRng.fill_bytes(&mut rnd);
                 (rnd, Some(rnd.to_vec()))
             }
         }
@@ -155,6 +159,39 @@ impl VoiceCrypto {
             out.extend_from_slice(payload);
             return Ok(out);
         }
+        if self.mode == CryptoMode::AeadXChaCha20Poly1305Rtpsize {
+            // In `rtpsize` mode, AAD is the 12-byte RTP header plus the 4-byte
+            // extension preamble (if present), while extension data words are encrypted
+            // before the codec payload.
+            let aad_len = if audio_level.is_some() {
+                RTP_HEADER_SIZE + 4
+            } else {
+                RTP_HEADER_SIZE
+            };
+            let (aad, ext_data) = header.split_at(aad_len);
+            let mut plaintext = Vec::with_capacity(ext_data.len() + payload.len());
+            plaintext.extend_from_slice(ext_data);
+            plaintext.extend_from_slice(payload);
+
+            let (nonce, suffix) = self.nonce_for_send(&header);
+            let mut ciphertext = self
+                .xchacha
+                .encrypt(
+                    XNonce::from_slice(&nonce),
+                    Payload {
+                        msg: &plaintext,
+                        aad,
+                    },
+                )
+                .map_err(|_| AudioError::Crypto("aead encrypt failed".into()))?;
+            if let Some(suffix) = suffix {
+                ciphertext.extend_from_slice(&suffix);
+            }
+            let mut out = aad.to_vec();
+            out.extend_from_slice(&ciphertext);
+            return Ok(out);
+        }
+
         let (nonce, suffix) = self.nonce_for_send(&header);
         let mut ciphertext = self
             .cipher
@@ -175,9 +212,35 @@ impl VoiceCrypto {
         if self.mode == CryptoMode::Plain {
             return Ok(packet[header.header_len..].to_vec());
         }
+        if self.mode == CryptoMode::AeadXChaCha20Poly1305Rtpsize {
+            let aad_len = if header.has_extension {
+                RTP_HEADER_SIZE + 4
+            } else {
+                RTP_HEADER_SIZE
+            };
+            if packet.len() < aad_len + 4 {
+                return Err(AudioError::Crypto("truncated rtpsize packet".into()));
+            }
+            let aad = &packet[..aad_len];
+            let body = &packet[aad_len..];
+            let (ct, suffix) = body.split_at(body.len() - 4);
+            let mut nonce = [0u8; 24];
+            nonce[..4].copy_from_slice(suffix);
+            let plain = self
+                .xchacha
+                .decrypt(XNonce::from_slice(&nonce), Payload { msg: ct, aad })
+                .map_err(|_| AudioError::Crypto("aead decrypt failed".into()))?;
+            let ext_data_len = header.header_len - aad_len;
+            if plain.len() < ext_data_len {
+                return Err(AudioError::Crypto("truncated decrypted extension".into()));
+            }
+            return Ok(plain[ext_data_len..].to_vec());
+        }
+
         let body = &packet[header.header_len..];
         let mut nonce = [0u8; 24];
         let ciphertext: &[u8] = match self.mode {
+            CryptoMode::AeadXChaCha20Poly1305Rtpsize => unreachable!(),
             CryptoMode::Normal | CryptoMode::Plain => {
                 nonce[..12].copy_from_slice(&packet[..12]);
                 body
@@ -228,10 +291,25 @@ mod tests {
 
     #[test]
     fn crypto_roundtrips_all_modes() {
+        roundtrip(CryptoMode::AeadXChaCha20Poly1305Rtpsize);
         roundtrip(CryptoMode::Normal);
         roundtrip(CryptoMode::Lite);
         roundtrip(CryptoMode::Suffix);
         roundtrip(CryptoMode::Plain);
+    }
+
+    #[test]
+    fn aead_rtpsize_authenticates_header_and_handles_no_extension() {
+        let key = [5u8; 32];
+        let mut sender = VoiceCrypto::new(&key, CryptoMode::AeadXChaCha20Poly1305Rtpsize);
+        let receiver = VoiceCrypto::new(&key, CryptoMode::AeadXChaCha20Poly1305Rtpsize);
+        let mut packet = sender
+            .encrypt(12, 4800, 0x9988_7766, None, b"voice-frame")
+            .unwrap();
+        assert_eq!(receiver.decrypt(&packet).unwrap(), b"voice-frame");
+        // Tampering with RTP sequence number (part of AAD) must fail AEAD verification.
+        packet[2] ^= 0x01;
+        assert!(receiver.decrypt(&packet).is_err());
     }
 
     #[test]
