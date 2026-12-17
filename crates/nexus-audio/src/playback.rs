@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 
 pub fn output_devices() -> Vec<DeviceInfo> {
+    crate::ensure_wasapi_mta();
     let host = cpal::default_host();
     let default_name = host
         .default_output_device()
@@ -168,6 +169,7 @@ pub struct Player {
 
 impl Player {
     pub fn open(device_name: Option<&str>) -> Result<Self> {
+        crate::ensure_wasapi_mta();
         let host = cpal::default_host();
         let device = match device_name {
             Some(name) if !name.is_empty() => host

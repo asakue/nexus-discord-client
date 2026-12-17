@@ -14,6 +14,7 @@ pub struct DeviceInfo {
 }
 
 pub fn input_devices() -> Vec<DeviceInfo> {
+    crate::ensure_wasapi_mta();
     let host = cpal::default_host();
     let default_name = host
         .default_input_device()
@@ -187,6 +188,7 @@ pub struct Microphone {
 
 impl Microphone {
     pub fn open(device_name: Option<&str>) -> Result<Self> {
+        crate::ensure_wasapi_mta();
         let host = cpal::default_host();
         let device = match device_name {
             Some(name) if !name.is_empty() => host

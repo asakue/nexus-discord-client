@@ -110,6 +110,8 @@ impl AudioHandle {
         let thread = std::thread::Builder::new()
             .name("nexus-audio".into())
             .spawn(move || {
+                crate::init_thread_mta();
+                crate::ensure_wasapi_mta();
                 let mut engine = AudioEngine::new(config);
                 if let Err(e) = engine.start() {
                     tracing::warn!(%e, "audio devices are not available yet");
