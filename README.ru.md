@@ -2,38 +2,33 @@
 
 # Nexus
 
-**Нативный Discord-клиент на Rust и `egui` с точным интерфейсом, собственным real-time STFT DSP-движком для голоса и живыми TOML-темами. Без WebView и Electron.**
+Нативный Discord-клиент на Rust и `egui` с точным интерфейсом, собственным real-time STFT DSP-движком для голоса и горячей перезагрузкой TOML-тем. Без WebView и Electron.
 
-[English](README.md) | **Русский**
-
-[![ci](https://github.com/asakue/nexus-discord-client/actions/workflows/ci.yml/badge.svg?style=for-the-badge)](https://github.com/asakue/nexus-discord-client/actions/workflows/ci.yml)
-[![Latest Release](https://img.shields.io/github/v/release/asakue/nexus-discord-client?style=for-the-badge&color=5865f2)](https://github.com/asakue/nexus-discord-client/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/asakue/nexus-discord-client/total?style=for-the-badge&color=b26bff)](https://github.com/asakue/nexus-discord-client/releases)
-[![Stars](https://img.shields.io/github/stars/asakue/nexus-discord-client?style=for-the-badge&color=f59e0b)](https://github.com/asakue/nexus-discord-client/stargazers)
-[![License](https://img.shields.io/github/license/asakue/nexus-discord-client?style=for-the-badge&color=10b981)](LICENSE)
-![Rust](https://img.shields.io/badge/Rust-1.80%2B-ea580c?style=for-the-badge&logo=rust&logoColor=white)
+[English](README.md) &middot; **Русский**
 
 <br />
 
-<a href="https://github.com/asakue/nexus-discord-client/releases/download/v0.1.1/nexus-v0.1.1-windows-x86_64.exe">
-  <img src="https://img.shields.io/badge/Скачать_Windows_EXE-24.6_MB-2563eb?style=for-the-badge&logo=windows&logoColor=white" alt="Скачать Windows EXE" />
-</a>
-<a href="https://github.com/asakue/nexus-discord-client/releases/download/v0.1.1/nexus-v0.1.1-windows-x86_64.zip">
-  <img src="https://img.shields.io/badge/Скачать_Portable_ZIP-9.6_MB-4f46e5?style=for-the-badge&logo=windows&logoColor=white" alt="Скачать Portable ZIP" />
-</a>
-<a href="https://github.com/asakue/nexus-discord-client/releases/latest">
-  <img src="https://img.shields.io/badge/Все_релизы-Latest-18181b?style=for-the-badge&logo=github&logoColor=white" alt="Все релизы" />
-</a>
+[![CI](https://github.com/asakue/nexus-discord-client/actions/workflows/ci.yml/badge.svg?style=flat-square&labelColor=18181b)](https://github.com/asakue/nexus-discord-client/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/asakue/nexus-discord-client?style=flat-square&labelColor=18181b&color=52525b)](https://github.com/asakue/nexus-discord-client/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/asakue/nexus-discord-client/total?style=flat-square&labelColor=18181b&color=3f3f46)](https://github.com/asakue/nexus-discord-client/releases)
+[![Stars](https://img.shields.io/github/stars/asakue/nexus-discord-client?style=flat-square&labelColor=18181b&color=3f3f46)](https://github.com/asakue/nexus-discord-client/stargazers)
+[![License](https://img.shields.io/github/license/asakue/nexus-discord-client?style=flat-square&labelColor=18181b&color=3f3f46)](LICENSE)
 
-<br /><br />
+[Скачать Windows EXE (24.6 MB)](https://github.com/asakue/nexus-discord-client/releases/download/v0.1.1/nexus-v0.1.1-windows-x86_64.exe) &nbsp;&middot;&nbsp; [Portable ZIP (9.6 MB)](https://github.com/asakue/nexus-discord-client/releases/download/v0.1.1/nexus-v0.1.1-windows-x86_64.zip) &nbsp;&middot;&nbsp; [Все релизы](https://github.com/asakue/nexus-discord-client/releases/latest)
 
-<img src="docs/demo.gif" alt="Демо DSP-пайплайна и живых TOML-тем Nexus" width="840" />
+<br />
+
+<img src="docs/demo.gif" alt="Схема DSP-пайплайна и встроенных TOML-тем Nexus" width="800" />
+
+<sub>Схематичная анимация DSP-цепочки и палитр встроенных TOML-тем.</sub>
 
 </div>
 
 ---
 
-Каждый цвет, радиус, отступ, размер шрифта и эффект в Nexus задаётся **токеном темы**. Темы — обычные TOML-файлы с горячей перезагрузкой на лету. Голосовой тракт построен на реальной DSP-цепочке (STFT-шумоподавление, гейт, AGC, EQ, лимитер) и RTP-транспорте с шифрованием XSalsa20/XChaCha20-Poly1305.
+## Обзор
+
+Каждый цвет, радиус, отступ, размер шрифта и эффект в Nexus задаётся токеном темы в обычном TOML-файле с горячей перезагрузкой во время работы клиента. Голосовой тракт построен на собственной DSP-цепочке (STFT-шумоподавление, гейт, AGC, 3-полосный EQ, лимитер) поверх RTP/XSalsa20-Poly1305 и XChaCha20-Poly1305.
 
 ```text
 crates/
@@ -41,19 +36,25 @@ crates/
   nexus-audio/  захват -> DSP -> кодек -> RTP, и RTP -> jitter -> кодек -> динамики
   nexus-ui/     движок тем, рендер чата, настройки, студия тем, приложение eframe
 src/
-  main.rs       CLI + запуск окна + headless self-test
+  main.rs       CLI, запуск окна, headless self-test
   net.rs        сетевой воркер (tokio), связанный с UI через каналы
 ```
 
-## Быстрый старт
+---
 
-### Готовые релизы (Windows x86_64)
+## Установка
 
-- Бинарник: [`nexus-v0.1.1-windows-x86_64.exe`](https://github.com/asakue/nexus-discord-client/releases/download/v0.1.1/nexus-v0.1.1-windows-x86_64.exe) (`24.6 MB`)
-- Портативный архив: [`nexus-v0.1.1-windows-x86_64.zip`](https://github.com/asakue/nexus-discord-client/releases/download/v0.1.1/nexus-v0.1.1-windows-x86_64.zip) (`9.6 MB`)
-- Контрольные суммы: [`SHA256SUMS-v0.1.1.txt`](https://github.com/asakue/nexus-discord-client/releases/download/v0.1.1/SHA256SUMS-v0.1.1.txt)
+### Готовые сборки (Windows x86_64)
+
+| Пакет | Файл | Размер |
+| :--- | :--- | :--- |
+| Исполняемый файл | [nexus-v0.1.1-windows-x86_64.exe](https://github.com/asakue/nexus-discord-client/releases/download/v0.1.1/nexus-v0.1.1-windows-x86_64.exe) | 24.6 MB |
+| Портативный архив | [nexus-v0.1.1-windows-x86_64.zip](https://github.com/asakue/nexus-discord-client/releases/download/v0.1.1/nexus-v0.1.1-windows-x86_64.zip) | 9.6 MB |
+| Контрольные суммы | [SHA256SUMS-v0.1.1.txt](https://github.com/asakue/nexus-discord-client/releases/download/v0.1.1/SHA256SUMS-v0.1.1.txt) | 198 B |
 
 ### Сборка из исходников
+
+Требования: Rust 1.80+ и линкер C (MSVC на Windows). Аудио работает через CPAL/WASAPI без дополнительных системных библиотек.
 
 ```bash
 cargo build --release
@@ -61,57 +62,124 @@ cargo build --release
 ./target/release/nexus --selftest # проверка аудио-пайплайна без окна
 ```
 
-Требования: Rust 1.80+, линкер C (MSVC на Windows). Аудио работает через CPAL/WASAPI без доп. системных библиотек.
-
 ```text
 nexus [--token <TOKEN>] [--qr] [--theme <NAME>] [--theme-dir <DIR>] [--config-dir <DIR>] [--log <FILTER>] [--selftest]
 ```
 
-## Способы входа
+Токен также можно передать через переменную окружения `DISCORD_TOKEN`.
 
-- **QR-код** (`nexus --qr`): `remote-auth-gateway.discord.gg/?v=2` с RSA-2048/RSA-OAEP.
-- **Email + пароль**: `POST /auth/login` с `X-Fingerprint`, поддержкой TOTP и резервных кодов (пароль не сохраняется).
-- **Токен**: прямая вставка токена (или через `DISCORD_TOKEN`).
-- **Браузер** (`nexus --browser`): запуск Edge/Chrome с временным профилем и чтение `localStorage.token` через CDP (решает проблему капчи).
+---
 
-## Что реализовано
+## Авторизация
+
+| Способ | Механизм | Особенности |
+| :--- | :--- | :--- |
+| **QR-код** (по умолчанию) | `wss://remote-auth-gateway.discord.gg/?v=2` с RSA-2048 / RSA-OAEP | Пароль не вводится. На IP с капчей шаг `finish` может блокироваться. |
+| **Email + пароль** | `POST /auth/login` с `X-Fingerprint`, `X-Super-Properties`, TOTP / backup 2FA | Пароль используется на один запрос и не сохраняется. Возможна капча. |
+| **Токен** | Вставка готового токена сессии | Мгновенный вход. |
+| **Браузер** (вкладка Token) | Запуск Edge/Chrome на `discord.com/login` с временным профилем и чтение `localStorage.token` по CDP | Позволяет пройти капчу в обычном браузере. |
+
+Флаги прямого запуска: `nexus --qr` и `nexus --browser`. Диагностика хендшейков:
+
+```bash
+cargo run -p nexus-core --example qr_probe
+cargo run -p nexus-core --example login_probe
+```
+
+---
+
+## Архитектура и возможности
 
 ### Протокол Discord (`crates/nexus-core`)
-- REST v10 с честным per-route rate limiter (`X-RateLimit-*`, глобальный backoff 429).
-- Gateway v10: Hello/Identify/Resume, heartbeat с jitter, экспоненциальный переподключение, voice state.
-- Voice signalling v4 и RTP с режимами `normal`/`lite`/`suffix` + `aead_xchacha20_poly1305_rtpsize`.
+- REST v10 с per-route rate limiter (`X-RateLimit-*`, глобальный backoff 429, `X-Super-Properties`).
+- Gateway v10: Hello/Identify/Resume, heartbeat с jitter, обнаружение зомби-соединений, экспоненциальное переподключение, статусы и op 4 voice state.
+- Voice signalling v4 (Identify, Ready, UDP IP discovery, Select Protocol, Session Description) с постоянным heartbeat.
+- RTP с расширением уровня звука и режимами шифрования `normal`, `lite`, `suffix`, а также `aead_xchacha20_poly1305_rtpsize`.
 
 ### Аудио DSP (`crates/nexus-audio`)
-- Захват CPAL (`f32`/`i16`/`u16`), ресемплинг windowed-sinc до 48 kHz.
-- **Спектральное шумоподавление (STFT)**: окно 10 мс (480 точек, sqrt-Hann, overlap-add), минимум-статистика шума, сглаживание SNR, фильтр Винера. На синтетическом шуме: **~10.4 dB подавления при < 1 dB потерь речи**.
-- Noise gate с гистерезисом, AGC по речи, лимитер пиков.
-- 3-полосный EQ + high-pass + notch 50/60 Hz с живым графиком АЧХ.
-- VAD, адаптивный jitter-буфер и отдельный аудио-поток без блокировки UI.
+- Захват CPAL (`f32`/`i16`/`u16`, любое число каналов, микширование в моно) и полифазный ресемплинг windowed-sinc (`44.1`/`48`/`96 kHz` -> `48 kHz` -> частота устройства).
+- **Спектральное шумоподавление STFT**: окно 10 мс (480 точек, sqrt-Hann, overlap-add), оценка шума minimum-statistics за 1 с, сглаживание SNR и фильтр Винера. Замер на синтетическом шуме: ~10.4 dB подавления при < 1 dB потерь речи.
+- Noise gate с гистерезисом, hold и независимыми attack/release.
+- AGC, адаптирующийся только во время речи, и лимитер пиков с мгновенной атакой.
+- 3-полосный EQ, high-pass и опциональный notch-фильтр 50/60 Hz с живым графиком АЧХ.
+- Адаптивный VAD и jitter-буфер в отдельном аудиопотоке рядом с сетевым воркером на `tokio::select!`.
 
-### Интерфейс и темы (`crates/nexus-ui`)
-- Вёрстка и пропорции как у Discord (панель серверов 72 px, сайдбар 240 px, хедер 48 px, список участников 240 px, кастомный заголовок окна 28 px).
-- Собственный векторный набор иконок (без шрифтовых эмодзи).
-- Кеширование аватаров и изображений (`%TEMP%\nexus-avatars`, LRU 256 текстур в памяти / 100 MiB на диске), лайтбокс, загрузка файлов до 25 MiB.
-- Поиск по каналу (`Ctrl+F`), быстрое переключение каналов (`Ctrl+K`), закреплённые сообщения, редактирование/удаление, реакции, markdown.
-- **Студия тем (`Ctrl+,` → NEXUS)**: 8 встроенных тем (`Discord Dark`, `Discord Light`, `Midnight`, `Graphite`, `Terminal`, `Glacier`, `Sakura`, `Amber`), горячая перезагрузка TOML за 2 секунды, см. `examples/theme-ultraviolet.toml`.
+### Интерфейс и кастомизация (`crates/nexus-ui`)
+- Пропорции и компоновка Discord: рейл серверов 72 px, сайдбар каналов 240 px, хедер 48 px, список участников 240 px, панель пользователя 52 px и кастомный заголовок окна 28 px.
+- Собственный векторный набор иконок 24x24 (без шрифтовых эмодзи).
+- Фоновая загрузка аватаров, иконок серверов и картинок с проверкой хостов Discord CDN (без заголовков авторизации), LRU-кеш в памяти (256 текстур) и на диске (`%TEMP%\nexus-avatars`, 100 MiB / 400 файлов), лайтбокс.
+- Настройки (`Ctrl+,`) со студией тем **NEXUS** (выбор цветов, слайдеры метрик, переключатели элементов, индикаторы DSP).
+- Markdown-lite, ответы, реакции, эмбеды, закреплённые сообщения, поиск по каналу (`Ctrl+F`), быстрое переключение каналов (`Ctrl+K`), редактирование/удаление, многострочный ввод (`Shift+Enter`), загрузка файлов до 25 MiB.
 
-## Тесты
+---
+
+## TOML-темы
+
+В комплекте 8 встроенных тем: `Discord Dark`, `Discord Light`, `Midnight`, `Graphite`, `Terminal`, `Glacier`, `Sakura`, `Amber`.
+
+```text
+Windows   %APPDATA%\Nexus\themes
+Linux     $XDG_CONFIG_HOME/Nexus/themes (или ~/.config/Nexus/themes)
+Переопред. --theme-dir <DIR> или $NEXUS_THEME_DIR
+```
+
+Изменения применяются автоматически в течение двух секунд после сохранения. Полный пример: [examples/theme-ultraviolet.toml](examples/theme-ultraviolet.toml).
+
+```toml
+name = "Ultraviolet"
+dark = true
+
+[palette]
+bg = "#0b0614"
+bg_panel = "#120a1f"
+accent = "#b26bff"
+text = "#f2e9ff"
+text_muted = "#9d8ab8"
+
+[metrics]
+radius = 14.0
+font_body = 15.0
+
+[effects]
+glow = true
+transparency = 0.12
+```
+
+---
+
+## Тестирование
 
 ```bash
 cargo run -- --selftest
 cargo test --workspace --lib --bins
 ```
 
-44 юнит-теста покрывают DSP-цепочку, ресемплер, криптографию RTP, jitter-буфер, парсер тем, форматирование сообщений и ответы авторизации (включая RSA-OAEP для QR).
+В воркспейсе **44 юнит-теста**: DSP-цепочка, ресемплер, криптография RTP, jitter-буфер, парсер тем, форматирование сообщений, ответы авторизации и round-trip RSA-OAEP для QR.
 
-## Честные ограничения
+---
 
-- **Opus** вынесен за feature-флаг `--features nexus-audio/opus` (требуется системная `libopus`).
-- **DAVE / MLS E2EE** для голоса пока не реализован.
-- **Неофициальный клиент**: использование пользовательских токенов нарушает ToS Discord.
-- Токены на Windows шифруются через **Windows DPAPI** (`CryptProtectData`), на Unix — права `0600`.
-- Треды/форумы и создание новых ЛС ещё в работе (см. [docs/ROADMAP.md](docs/ROADMAP.md)).
+## Ограничения
+
+- **Opus** включается флагом `--features nexus-audio/opus` (нужна системная `libopus`). Без него используется тестовый PCM-кодек.
+- **DAVE / MLS E2EE** для голоса пока не реализован; серверы с обязательным DAVE могут отклонять голосовое подключение.
+- **Неофициальный клиент**: использование пользовательских токенов нарушает ToS Discord. Токены ботов (`Bot <token>`) работают для REST/gateway.
+- **Хранение токенов**: на Windows шифруются через DPAPI (`CryptProtectData`), на Unix — права файла `0600`.
+- **В планах**: треды, форумы и интерфейс создания ЛС (см. [docs/ROADMAP.md](docs/ROADMAP.md)).
+- Капчи не обходятся и не автоматизируются — используйте QR или вход через браузер (CDP).
+
+---
+
+## Горячие клавиши
+
+| Комбинация | Действие |
+| :--- | :--- |
+| `Enter` / `Shift+Enter` | Отправить сообщение / новая строка |
+| `Ctrl+F` | Поиск по каналу |
+| `Ctrl+K` | Быстрый переход к каналу |
+| `Ctrl+,` / `Esc` | Открыть / закрыть настройки |
+| `Ctrl+Shift+M` | Включить / выключить микрофон |
+| `Ctrl+Shift+D` | Включить / выключить звук |
 
 ## Лицензия
 
-Проект распространяется под лицензией [MIT](LICENSE).
+[MIT](LICENSE)
