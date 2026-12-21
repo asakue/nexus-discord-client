@@ -76,6 +76,7 @@ fn probe_settings_color_picker_and_combobox_escape_two_step() {
     for _ in 0..2 {
         let mut logout = false;
         let mut theme_changed = false;
+        let mut edit_profile = None;
         let mut args = settings::Args {
             theme: theme.clone(),
             themes: &mut themes,
@@ -85,6 +86,8 @@ fn probe_settings_color_picker_and_combobox_escape_two_step() {
             connection: &ConnectionStatus::Ready,
             logout: &mut logout,
             theme_changed: &mut theme_changed,
+            edit_profile: &mut edit_profile,
+            rate_limit_hits: 0,
         };
         let _ = run_ui_cleared(
             &ctx,
@@ -104,6 +107,7 @@ fn probe_settings_color_picker_and_combobox_escape_two_step() {
     for _ in 0..2 {
         let mut logout = false;
         let mut theme_changed = false;
+        let mut edit_profile = None;
         let mut args = settings::Args {
             theme: theme.clone(),
             themes: &mut themes,
@@ -113,6 +117,8 @@ fn probe_settings_color_picker_and_combobox_escape_two_step() {
             connection: &ConnectionStatus::Ready,
             logout: &mut logout,
             theme_changed: &mut theme_changed,
+            edit_profile: &mut edit_profile,
+            rate_limit_hits: 0,
         };
         let _ = run_ui_cleared(
             &ctx,
@@ -130,6 +136,7 @@ fn probe_settings_color_picker_and_combobox_escape_two_step() {
     {
         let mut logout = false;
         let mut theme_changed = false;
+        let mut edit_profile = None;
         let mut args = settings::Args {
             theme: theme.clone(),
             themes: &mut themes,
@@ -139,6 +146,8 @@ fn probe_settings_color_picker_and_combobox_escape_two_step() {
             connection: &ConnectionStatus::Ready,
             logout: &mut logout,
             theme_changed: &mut theme_changed,
+            edit_profile: &mut edit_profile,
+            rate_limit_hits: 0,
         };
         let _ = run_ui_cleared(
             &ctx,
@@ -162,6 +171,7 @@ fn probe_settings_color_picker_and_combobox_escape_two_step() {
         |ui| {
             let mut logout = false;
             let mut theme_changed = false;
+            let mut edit_profile = None;
             let mut args = settings::Args {
                 theme: theme.clone(),
                 themes: &mut themes,
@@ -171,6 +181,8 @@ fn probe_settings_color_picker_and_combobox_escape_two_step() {
                 connection: &ConnectionStatus::Ready,
                 logout: &mut logout,
                 theme_changed: &mut theme_changed,
+                edit_profile: &mut edit_profile,
+                rate_limit_hits: 0,
             };
             let _ = settings::window(ui.ctx(), &mut state, &mut args);
         },
@@ -190,6 +202,7 @@ fn probe_settings_color_picker_and_combobox_escape_two_step() {
         |ui| {
             let mut logout = false;
             let mut theme_changed = false;
+            let mut edit_profile = None;
             let mut args = settings::Args {
                 theme: theme.clone(),
                 themes: &mut themes,
@@ -199,6 +212,8 @@ fn probe_settings_color_picker_and_combobox_escape_two_step() {
                 connection: &ConnectionStatus::Ready,
                 logout: &mut logout,
                 theme_changed: &mut theme_changed,
+                edit_profile: &mut edit_profile,
+                rate_limit_hits: 0,
             };
             let _ = settings::window(ui.ctx(), &mut state, &mut args);
         },
@@ -223,6 +238,7 @@ fn probe_color_edit_button_opens_egui_popup_and_blocks_settings_close() {
     for _ in 0..2 {
         let mut logout = false;
         let mut theme_changed = false;
+        let mut edit_profile = None;
         let mut args = settings::Args {
             theme: theme.clone(),
             themes: &mut themes,
@@ -232,6 +248,8 @@ fn probe_color_edit_button_opens_egui_popup_and_blocks_settings_close() {
             connection: &ConnectionStatus::Ready,
             logout: &mut logout,
             theme_changed: &mut theme_changed,
+            edit_profile: &mut edit_profile,
+            rate_limit_hits: 0,
         };
         let _ = run_ui_cleared(
             &ctx,
@@ -314,6 +332,7 @@ fn probe_composer_utf8_midstring_cursor_emoji_insertion_preserves_cursor_and_foc
                     &[],
                     &mut emoji_open,
                     false,
+                    true,
                 );
             });
         },
@@ -347,6 +366,7 @@ fn probe_composer_utf8_midstring_cursor_emoji_insertion_preserves_cursor_and_foc
                 &[],
                 &mut emoji_open,
                 false,
+                true,
             );
         });
     });
@@ -371,6 +391,7 @@ fn probe_composer_utf8_midstring_cursor_emoji_insertion_preserves_cursor_and_foc
                     &[],
                     &mut emoji_open,
                     false,
+                    true,
                 );
             });
         },
@@ -399,6 +420,7 @@ fn probe_composer_utf8_midstring_cursor_emoji_insertion_preserves_cursor_and_foc
                 &[],
                 &mut emoji_open,
                 false,
+                true,
             );
         });
     });
@@ -431,6 +453,7 @@ fn probe_composer_utf8_midstring_cursor_emoji_insertion_preserves_cursor_and_foc
                 &[],
                 &mut emoji_open,
                 false,
+                true,
             );
         });
     });
@@ -706,6 +729,7 @@ fn probe_settings_account_logout_button_click_sets_logout_flag() {
     for y in (260..=440).step_by(10) {
         let mut logout = false;
         let mut theme_changed = false;
+        let mut edit_profile = None;
         let mut args = settings::Args {
             theme: theme.clone(),
             themes: &mut themes,
@@ -715,6 +739,8 @@ fn probe_settings_account_logout_button_click_sets_logout_flag() {
             connection: &ConnectionStatus::Ready,
             logout: &mut logout,
             theme_changed: &mut theme_changed,
+            edit_profile: &mut edit_profile,
+            rate_limit_hits: 0,
         };
         click_at(&ctx, screen, Pos2::new(350.0, y as f32), |ui| {
             let _ = settings::window(ui.ctx(), &mut state, &mut args);

@@ -17,6 +17,8 @@ pub struct HeaderAction {
     pub toggle_members: bool,
     pub toggle_pins: bool,
     pub clear_search: bool,
+    pub call_dm: bool,
+    pub submit_search: bool,
 }
 
 /// Channel header: channel icon and name, optional topic, inline search box, and tools.
@@ -150,6 +152,12 @@ pub fn channel_header(
         resp.on_hover_text(hint)
     };
 
+    if matches!(channel.kind(), ChannelKind::Dm | ChannelKind::Group)
+        && tool(ui, Icon::Speaker, 32.0, "Начать голосовой звонок").clicked()
+    {
+        action.call_dm = true;
+    }
+
     if tool(ui, Icon::Pin, 32.0, "Закреплённые сообщения").clicked() {
         action.toggle_pins = true;
     }
@@ -209,6 +217,12 @@ pub fn channel_header(
     );
     if focus_search_now {
         edit_resp.request_focus();
+    }
+    if edit_resp.lost_focus()
+        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+        && !search_query.trim().is_empty()
+    {
+        action.submit_search = true;
     }
     if search_query.is_empty() {
         icons::draw(
@@ -576,6 +590,9 @@ pub struct MessagesAction {
     pub edit: Option<Message>,
     pub delete: Option<Id>,
     pub toggle_reaction: Option<(Id, String, bool)>,
+    pub toggle_pin: Option<(Id, bool)>,
+    pub create_thread: Option<Message>,
+    pub open_user_profile: Option<Id>,
     pub preview_image: Option<String>,
     pub load_more: bool,
 }
@@ -619,8 +636,8 @@ fn message_row(
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         if !grouped && show_avatars {
-            let (rect, _) =
-                ui.allocate_exact_size(Vec2::new(gutter, m.avatar_message), Sense::hover());
+            let (rect, av_resp) =
+                ui.allocate_exact_size(Vec2::new(gutter, m.avatar_message), Sense::click());
             let center = Pos2::new(rect.min.x + 16.0 + m.avatar_message * 0.5, rect.center().y);
             let color = chat::user_color(theme, &message.author);
             let avatar = message.author.avatar_url(96);
@@ -631,6 +648,9 @@ fn message_row(
                 color,
                 avatar.as_deref(),
             );
+            if !overlay_blocks_input && av_resp.clicked() {
+                action.open_user_profile = Some(message.author.id);
+            }
         } else {
             let w = if show_avatars { gutter } else { 16.0 };
             let _ = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
@@ -641,11 +661,17 @@ fn message_row(
             if !grouped {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(
-                        RichText::new(message.author.display_name())
-                            .font(crate::ui::bold(m.font_body))
-                            .color(author_color(theme, &message.author)),
+                    let name_resp = ui.add(
+                        egui::Label::new(
+                            RichText::new(message.author.display_name())
+                                .font(crate::ui::bold(m.font_body))
+                                .color(author_color(theme, &message.author)),
+                        )
+                        .sense(Sense::click()),
                     );
+                    if !overlay_blocks_input && name_resp.clicked() {
+                        action.open_user_profile = Some(message.author.id);
+                    }
                     if message.author.bot {
                         let (rect, _) =
                             ui.allocate_exact_size(Vec2::new(32.0, 15.0), Sense::hover());
@@ -1008,8 +1034,8 @@ pub fn messages<'a>(
             if let Some(target_msg) = all_messages.iter().find(|m| m.id == target_id) {
                 let is_own = me.map(|u| u.id == target_msg.author.id).unwrap_or(false);
                 let screen = ui.ctx().content_rect();
-                let menu_w = 180.0;
-                let menu_h = if is_own { 156.0 } else { 98.0 };
+                let menu_w = 192.0;
+                let menu_h = if is_own { 208.0 } else { 150.0 };
                 let clamped = Pos2::new(
                     raw_pos.x.clamp(
                         screen.min.x + 4.0,
@@ -1064,6 +1090,19 @@ pub fn messages<'a>(
 
                                 if menu_item("Ответить", false) {
                                     action.reply = Some(target_msg.clone());
+                                    *message_context_menu = None;
+                                }
+                                let pin_label = if target_msg.pinned {
+                                    "Открепить"
+                                } else {
+                                    "Закрепить"
+                                };
+                                if menu_item(pin_label, false) {
+                                    action.toggle_pin = Some((target_msg.id, !target_msg.pinned));
+                                    *message_context_menu = None;
+                                }
+                                if menu_item("Создать ветку", false) {
+                                    action.create_thread = Some(target_msg.clone());
                                     *message_context_menu = None;
                                 }
                                 if menu_item("Копировать текст", false) {
@@ -1165,12 +1204,18 @@ pub fn composer(
     pending_files: &[UploadFile],
     emoji_picker_open: &mut bool,
     overlay_blocks_input: bool,
+    can_send: bool,
 ) -> ComposerAction {
     let mut action = ComposerAction::default();
-    if overlay_blocks_input {
+    if overlay_blocks_input || !can_send {
         *emoji_picker_open = false;
     }
-    ui.add_enabled_ui(!overlay_blocks_input, |ui| {
+    ui.add_enabled_ui(!overlay_blocks_input && can_send, |ui| {
+        let effective_placeholder = if can_send {
+            placeholder
+        } else {
+            "У вас нет прав писать в этот канал"
+        };
         let m = &theme.metrics;
         let padding = m.padding_chat;
         let edit_id = egui::Id::unique("nexus-composer-input");
@@ -1428,7 +1473,9 @@ pub fn composer(
             egui::TextEdit::multiline(text)
                 .id(edit_id)
                 .desired_rows(lines)
-                .hint_text(RichText::new(placeholder).color(theme.palette.text_faint.alpha(0.9)))
+                .hint_text(
+                    RichText::new(effective_placeholder).color(theme.palette.text_faint.alpha(0.9)),
+                )
                 .desired_width(f32::INFINITY)
                 .frame(egui::Frame::NONE)
                 .text_color(theme.text_strong())
@@ -1557,6 +1604,7 @@ mod tests {
                         &[],
                         &mut emoji_open,
                         false,
+                        true,
                     );
                 });
             },
@@ -1590,6 +1638,7 @@ mod tests {
                             &[],
                             &mut emoji_open,
                             false,
+                            true,
                         );
                     });
                 },
@@ -1637,6 +1686,7 @@ mod tests {
                         &[],
                         &mut emoji_open,
                         false,
+                        true,
                     );
                 });
             });
@@ -1673,6 +1723,7 @@ mod tests {
                         &[],
                         &mut emoji_open,
                         false,
+                        true,
                     );
                 });
             },
@@ -1702,6 +1753,7 @@ mod tests {
                         &[],
                         &mut emoji_open,
                         false,
+                        true,
                     );
                 });
             });

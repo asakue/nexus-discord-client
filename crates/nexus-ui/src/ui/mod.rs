@@ -4,6 +4,7 @@
 pub mod chat;
 pub mod customize;
 pub mod editors;
+pub mod friends;
 pub mod icons;
 pub mod images;
 pub mod members;

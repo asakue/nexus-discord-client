@@ -35,6 +35,10 @@ pub struct AudioSnapshot {
     pub eq_curve: Vec<(f32, f32)>,
     pub devices_loaded: bool,
     pub devices_gen: u64,
+    pub voice_ping_ms: u32,
+    pub dave_active: bool,
+    pub dave_protocol_version: u16,
+    pub dave_privacy_code: Option<String>,
 }
 
 impl Default for AudioSnapshot {
@@ -49,13 +53,17 @@ impl Default for AudioSnapshot {
             rtp_packets_in: 0,
             mic_name: None,
             speaker_name: None,
-            codec_name: "pcm-s16le",
+            codec_name: "opus",
             is_running: false,
             in_voice: false,
             volume: 1.0,
             eq_curve: Vec::new(),
             devices_loaded: false,
             devices_gen: 0,
+            voice_ping_ms: 0,
+            dave_active: false,
+            dave_protocol_version: 0,
+            dave_privacy_code: None,
         }
     }
 }
@@ -109,6 +117,7 @@ impl AudioHandle {
 
         let thread = std::thread::Builder::new()
             .name("nexus-audio".into())
+            .stack_size(4 * 1024 * 1024)
             .spawn(move || {
                 crate::init_thread_mta();
                 crate::ensure_wasapi_mta();
@@ -259,6 +268,11 @@ impl AudioHandle {
                             s.is_running = engine.is_running();
                             s.in_voice = in_voice_now;
                             s.volume = engine.config.volume;
+                            s.voice_ping_ms = engine.voice_ping_ms();
+                            let (dave_active, dave_ver, dave_code) = engine.dave_info();
+                            s.dave_active = dave_active;
+                            s.dave_protocol_version = dave_ver;
+                            s.dave_privacy_code = dave_code;
                             if eq_dirty {
                                 s.eq_curve.clear();
                                 s.eq_curve.extend_from_slice(&cached_curve);
@@ -412,6 +426,10 @@ mod tests {
             eq_curve: Vec::new(),
             devices_loaded: false,
             devices_gen: 0,
+            voice_ping_ms: 0,
+            dave_active: false,
+            dave_protocol_version: 0,
+            dave_privacy_code: None,
         };
         assert!(!snap.devices_loaded);
         assert_eq!(snap.devices_gen, 0);

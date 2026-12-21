@@ -43,6 +43,8 @@ pub struct UiPrefs {
     pub show_topic: bool,
     pub show_typing: bool,
     pub highlight_mentions: bool,
+    pub notify_flash: bool,
+    pub notify_sound: bool,
     /// Cozy keeps Discord's spacing, compact shrinks every row.
     pub compact: bool,
     /// Interface scale, applied as pixels-per-point.
@@ -70,6 +72,8 @@ impl Default for UiPrefs {
             show_topic: true,
             show_typing: true,
             highlight_mentions: true,
+            notify_flash: true,
+            notify_sound: false,
             compact: false,
             scale: 1.0,
             message_font_scale: 1.0,

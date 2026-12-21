@@ -85,6 +85,8 @@ pub struct SettingsState {
     pub devices_loaded: bool,
     pub devices_gen: u64,
     pub devices_refresh_requested: bool,
+    pub profile_name_draft: String,
+    pub profile_name_synced: bool,
 }
 
 impl Default for SettingsState {
@@ -99,6 +101,8 @@ impl Default for SettingsState {
             devices_loaded: false,
             devices_gen: 0,
             devices_refresh_requested: false,
+            profile_name_draft: String::new(),
+            profile_name_synced: false,
         }
     }
 }
@@ -142,6 +146,8 @@ pub struct Args<'a> {
     pub connection: &'a ConnectionStatus,
     pub logout: &'a mut bool,
     pub theme_changed: &'a mut bool,
+    pub edit_profile: &'a mut Option<String>,
+    pub rate_limit_hits: u64,
 }
 
 const NAV_W: f32 = 248.0;
@@ -395,7 +401,7 @@ pub fn window(ctx: &egui::Context, state: &mut SettingsState, args: &mut Args<'_
 
                     match state.tab {
                         Tab::Account => account_page(ui, &theme, args, &mut theme_changed),
-                        Tab::Profile => profile_page(ui, &theme, args),
+                        Tab::Profile => profile_page(ui, &theme, state, args),
                         Tab::Privacy => privacy_page(ui, &theme, state, args),
                         Tab::Apps => apps_page(ui, &theme),
                         Tab::Devices => devices_page(ui, &theme, args),
@@ -584,15 +590,39 @@ fn account_page(ui: &mut Ui, theme: &Theme, args: &mut Args<'_>, changed: &mut b
     let _ = changed;
 }
 
-fn profile_page(ui: &mut Ui, theme: &Theme, args: &mut Args<'_>) {
+fn profile_page(ui: &mut Ui, theme: &Theme, state: &mut SettingsState, args: &mut Args<'_>) {
     let name = args
         .me
         .map(|u| u.display_name().to_string())
         .unwrap_or_else(|| "—".into());
+    if !state.profile_name_synced {
+        if let Some(me) = args.me {
+            state.profile_name_draft = me
+                .global_name
+                .clone()
+                .unwrap_or_else(|| me.username.clone());
+            state.profile_name_synced = true;
+        }
+    }
+    editors::heading(ui, theme, "Отображаемое имя");
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut state.profile_name_draft)
+                .id(egui::Id::unique("profile-display-name"))
+                .hint_text("Отображаемое имя")
+                .desired_width(280.0),
+        );
+        let can_save = args.me.is_some() && !state.profile_name_draft.trim().is_empty();
+        if editors::accent_button(ui, theme, "Сохранить", can_save) {
+            *args.edit_profile = Some(state.profile_name_draft.trim().to_string());
+            state.flash("Запрос на обновление профиля отправлен");
+        }
+    });
+    ui.add_space(12.0);
     editors::note(
         ui,
         theme,
-        "Профиль берётся из Discord. Изменение имени, аватара и описания пока доступно только в официальном клиенте.",
+        "Аватар и баннер по-прежнему редактируются в официальном клиенте Discord.",
     );
     editors::heading(ui, theme, "Предпросмотр");
     let card = egui::Frame::NONE
@@ -791,6 +821,34 @@ fn appearance_page(
         if editors::plain_button(ui, theme, "Перезагрузить с диска") {
             let n = args.themes.reload();
             state.flash(format!("Перечитано тем: {n}"));
+        }
+        if editors::plain_button(ui, theme, "Экспорт темы...") {
+            let suggested = format!(
+                "{}.toml",
+                args.themes
+                    .active_theme()
+                    .name
+                    .to_lowercase()
+                    .replace(' ', "-")
+            );
+            if let Some(path) = save_toml_dialog(&suggested) {
+                match args.themes.active_theme().export_to_path(&path) {
+                    Ok(()) => state.flash(format!("Экспортировано: {}", path.display())),
+                    Err(e) => state.flash(format!("Ошибка экспорта: {e}")),
+                }
+            }
+        }
+        if editors::plain_button(ui, theme, "Импорт темы...") {
+            if let Some(path) = pick_toml_dialog() {
+                match args.themes.import_from_path(&path) {
+                    Ok(name) => {
+                        args.prefs.theme = name.clone();
+                        *changed = true;
+                        state.flash(format!("Импортирована тема: {name}"));
+                    }
+                    Err(e) => state.flash(format!("Ошибка импорта: {e}")),
+                }
+            }
         }
     });
     ui.add_space(10.0);
@@ -1003,17 +1061,27 @@ fn voice_page(ui: &mut Ui, theme: &Theme, state: &mut SettingsState, args: &mut 
 }
 
 fn notifications_page(ui: &mut Ui, theme: &Theme, args: &mut Args<'_>) {
-    editors::note(
-        ui,
-        theme,
-        "Клиент не отправляет системные уведомления; непрочитанные и упоминания видны в интерфейсе.",
-    );
+    editors::heading(ui, theme, "Уведомления");
     editors::toggle_row(
         ui,
         theme,
         "Подсвечивать упоминания",
         "Сообщения с @упоминанием получают цветную подложку",
         &mut args.prefs.ui.highlight_mentions,
+    );
+    editors::toggle_row(
+        ui,
+        theme,
+        "Мигать на панели задач",
+        "Привлекать внимание к окну при ЛС или @упоминании, если окно не в фокусе",
+        &mut args.prefs.ui.notify_flash,
+    );
+    editors::toggle_row(
+        ui,
+        theme,
+        "Звуковой сигнал",
+        "Воспроизводить системный звук при входящем ЛС или @упоминании",
+        &mut args.prefs.ui.notify_sound,
     );
 }
 
@@ -1117,18 +1185,190 @@ fn about_page(ui: &mut Ui, theme: &Theme, args: &mut Args<'_>) {
     } else {
         0.0
     };
+    let dave_label = if snap.dave_active {
+        match &snap.dave_privacy_code {
+            Some(code) => format!("v{} активен (код: {code})", snap.dave_protocol_version),
+            None => format!("v{} активен", snap.dave_protocol_version),
+        }
+    } else if snap.dave_protocol_version > 0 {
+        format!("v{} согласование", snap.dave_protocol_version)
+    } else {
+        "не активен".into()
+    };
+    let img_count = crate::ui::images::cached_count();
     ui.label(
         RichText::new(format!(
-            "Аудиоустройства: {}\nКодек: {}\nПакетов отправлено: {}\nПакетов получено: {}\nПотерь: {:.1}%",
+            "Аудиоустройства: {}\nКодек: {}\nDAVE E2EE: {}\nПинг голоса: {} мс\nПакетов отправлено: {}\nПакетов получено: {}\nПотерь: {:.1}% · переупорядочено: {}\nREST 429 лимитов: {}\nТекстур в кэше: {}",
             if snap.is_running { "открыты" } else { "нет доступа" },
             snap.codec_name,
+            dave_label,
+            snap.voice_ping_ms,
             snap.frames_sent,
             snap.rtp_packets_in,
             loss_pct,
+            snap.jitter_stats.reordered,
+            args.rate_limit_hits,
+            img_count,
         ))
         .size(12.5)
         .color(theme.palette.text_muted.0),
     );
+}
+
+#[cfg(target_os = "windows")]
+fn pick_toml_dialog() -> Option<std::path::PathBuf> {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct OpenFileNameW {
+        l_struct_size: u32,
+        hwnd_owner: *mut c_void,
+        h_instance: *mut c_void,
+        lpstr_filter: *const u16,
+        lpstr_custom_filter: *mut u16,
+        n_max_cust_filter: u32,
+        n_filter_index: u32,
+        lpstr_file: *mut u16,
+        n_max_file: u32,
+        lpstr_file_title: *mut u16,
+        n_max_file_title: u32,
+        lpstr_initial_dir: *const u16,
+        lpstr_title: *const u16,
+        flags: u32,
+        n_file_offset: u16,
+        n_file_extension: u16,
+        lpstr_def_ext: *const u16,
+        l_cust_data: usize,
+        lpfn_hook: *const c_void,
+        lp_template_name: *const u16,
+        pv_reserved: *mut c_void,
+        dw_reserved: u32,
+        flags_ex: u32,
+    }
+    #[link(name = "comdlg32")]
+    unsafe extern "system" {
+        fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+    }
+    let mut buf = vec![0u16; 1024];
+    let title: Vec<u16> = "Импорт темы Nexus\0".encode_utf16().collect();
+    let filter: Vec<u16> = "TOML Themes\0*.toml\0All Files\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let mut ofn = OpenFileNameW {
+        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: std::ptr::null_mut(),
+        h_instance: std::ptr::null_mut(),
+        lpstr_filter: filter.as_ptr(),
+        lpstr_custom_filter: std::ptr::null_mut(),
+        n_max_cust_filter: 0,
+        n_filter_index: 1,
+        lpstr_file: buf.as_mut_ptr(),
+        n_max_file: buf.len() as u32,
+        lpstr_file_title: std::ptr::null_mut(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: std::ptr::null(),
+        lpstr_title: title.as_ptr(),
+        flags: 0x0008_1008, // EXPLORER | FILEMUSTEXIST | NOCHANGEDIR
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: std::ptr::null(),
+        l_cust_data: 0,
+        lpfn_hook: std::ptr::null(),
+        lp_template_name: std::ptr::null(),
+        pv_reserved: std::ptr::null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+    if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(std::path::PathBuf::from(String::from_utf16_lossy(
+        &buf[..end],
+    )))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn pick_toml_dialog() -> Option<std::path::PathBuf> {
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn save_toml_dialog(suggested: &str) -> Option<std::path::PathBuf> {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct OpenFileNameW {
+        l_struct_size: u32,
+        hwnd_owner: *mut c_void,
+        h_instance: *mut c_void,
+        lpstr_filter: *const u16,
+        lpstr_custom_filter: *mut u16,
+        n_max_cust_filter: u32,
+        n_filter_index: u32,
+        lpstr_file: *mut u16,
+        n_max_file: u32,
+        lpstr_file_title: *mut u16,
+        n_max_file_title: u32,
+        lpstr_initial_dir: *const u16,
+        lpstr_title: *const u16,
+        flags: u32,
+        n_file_offset: u16,
+        n_file_extension: u16,
+        lpstr_def_ext: *const u16,
+        l_cust_data: usize,
+        lpfn_hook: *const c_void,
+        lp_template_name: *const u16,
+        pv_reserved: *mut c_void,
+        dw_reserved: u32,
+        flags_ex: u32,
+    }
+    #[link(name = "comdlg32")]
+    unsafe extern "system" {
+        fn GetSaveFileNameW(lpofn: *mut OpenFileNameW) -> i32;
+    }
+    let mut buf = vec![0u16; 1024];
+    for (i, ch) in suggested.encode_utf16().take(1000).enumerate() {
+        buf[i] = ch;
+    }
+    let title: Vec<u16> = "Экспорт темы Nexus\0".encode_utf16().collect();
+    let filter: Vec<u16> = "TOML Themes\0*.toml\0\0".encode_utf16().collect();
+    let def_ext: Vec<u16> = "toml\0".encode_utf16().collect();
+    let mut ofn = OpenFileNameW {
+        l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+        hwnd_owner: std::ptr::null_mut(),
+        h_instance: std::ptr::null_mut(),
+        lpstr_filter: filter.as_ptr(),
+        lpstr_custom_filter: std::ptr::null_mut(),
+        n_max_cust_filter: 0,
+        n_filter_index: 1,
+        lpstr_file: buf.as_mut_ptr(),
+        n_max_file: buf.len() as u32,
+        lpstr_file_title: std::ptr::null_mut(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: std::ptr::null(),
+        lpstr_title: title.as_ptr(),
+        flags: 0x0008_000A, // EXPLORER | OVERWRITEPROMPT | NOCHANGEDIR
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: def_ext.as_ptr(),
+        l_cust_data: 0,
+        lpfn_hook: std::ptr::null(),
+        lp_template_name: std::ptr::null(),
+        pv_reserved: std::ptr::null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+    if unsafe { GetSaveFileNameW(&mut ofn) } == 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(std::path::PathBuf::from(String::from_utf16_lossy(
+        &buf[..end],
+    )))
+}
+
+#[cfg(not(target_os = "windows"))]
+fn save_toml_dialog(_suggested: &str) -> Option<std::path::PathBuf> {
+    None
 }
 
 fn open_folder(dir: &std::path::Path) {
@@ -1173,6 +1413,7 @@ mod tests {
         audio: &'a AudioHandle,
         logout: &'a mut bool,
         theme_changed: &'a mut bool,
+        edit_profile: &'a mut Option<String>,
     ) -> Args<'a> {
         Args {
             theme,
@@ -1183,6 +1424,8 @@ mod tests {
             connection: &ConnectionStatus::Ready,
             logout,
             theme_changed,
+            edit_profile,
+            rate_limit_hits: 0,
         }
     }
 
@@ -1206,6 +1449,7 @@ mod tests {
         while !state.devices_loaded && Instant::now() < deadline {
             let mut logout = false;
             let mut theme_changed = false;
+            let mut edit_profile = None;
             let mut args = test_args(
                 theme.clone(),
                 &mut themes,
@@ -1213,6 +1457,7 @@ mod tests {
                 &audio,
                 &mut logout,
                 &mut theme_changed,
+                &mut edit_profile,
             );
             let _ = run_ui_cleared(
                 &ctx,
@@ -1242,6 +1487,7 @@ mod tests {
         state.open_tab(Tab::Language);
         let mut logout = false;
         let mut theme_changed = false;
+        let mut edit_profile = None;
         {
             let mut args = test_args(
                 theme.clone(),
@@ -1250,6 +1496,7 @@ mod tests {
                 &audio,
                 &mut logout,
                 &mut theme_changed,
+                &mut edit_profile,
             );
             let _ = run_ui_cleared(
                 &ctx,
@@ -1268,6 +1515,7 @@ mod tests {
         egui::Popup::open_id(&ctx, combo_id);
         // Render one frame so popup is registered open in egui memory.
         {
+            let mut edit_profile = None;
             let mut args = test_args(
                 theme.clone(),
                 &mut themes,
@@ -1275,6 +1523,7 @@ mod tests {
                 &audio,
                 &mut logout,
                 &mut theme_changed,
+                &mut edit_profile,
             );
             let _ = run_ui_cleared(
                 &ctx,
@@ -1291,6 +1540,7 @@ mod tests {
 
         // Press Escape while popup is open: Settings must stay open!
         {
+            let mut edit_profile = None;
             let mut args = test_args(
                 theme.clone(),
                 &mut themes,
@@ -1298,6 +1548,7 @@ mod tests {
                 &audio,
                 &mut logout,
                 &mut theme_changed,
+                &mut edit_profile,
             );
             let mut esc = egui::RawInput {
                 screen_rect: Some(screen),
@@ -1322,6 +1573,7 @@ mod tests {
         // Close popup if still open, then press Escape again: now Settings closes!
         egui::Popup::close_all(&ctx);
         {
+            let mut edit_profile = None;
             let mut args = test_args(
                 theme.clone(),
                 &mut themes,
@@ -1329,6 +1581,7 @@ mod tests {
                 &audio,
                 &mut logout,
                 &mut theme_changed,
+                &mut edit_profile,
             );
             let mut esc = egui::RawInput {
                 screen_rect: Some(screen),
@@ -1371,6 +1624,7 @@ mod tests {
         for _ in 0..5 {
             let mut logout = false;
             let mut theme_changed = false;
+            let mut edit_profile = None;
             let mut args = test_args(
                 theme.clone(),
                 &mut themes,
@@ -1378,6 +1632,7 @@ mod tests {
                 &audio,
                 &mut logout,
                 &mut theme_changed,
+                &mut edit_profile,
             );
             let _ = run_ui_cleared(
                 &ctx,

@@ -5,10 +5,10 @@ edition = "2021"
 license = "MIT"
 
 [features]
-default = []
-# Real Opus encoding/decoding needs the system libopus. Without this feature the
-# engine still runs its full DSP + transport chain using the PCM test codec.
-opus = ["dep:audiopus"]
+default = ["opus"]
+# Pure-Rust RFC 6716 Opus implementation (no system libopus required).
+# Disable default features to fall back to the PCM test codec.
+opus = ["dep:opus1"]
 
 [dependencies]
 nexus-core = { path = "../nexus-core" }
@@ -22,4 +22,4 @@ tokio = { version = "1", features = ["rt", "sync", "time", "net", "macros"] }
 tracing = "0.1"
 serde = { version = "1", features = ["derive"] }
 thiserror = "1"
-audiopus = { version = "0.2", optional = true }
+opus1 = { version = "0.3.0", optional = true }

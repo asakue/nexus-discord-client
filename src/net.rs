@@ -173,13 +173,14 @@ struct Net {
     /// Active voice handshake task.
     voice_rx: Option<tmpsc::UnboundedReceiver<Result<VoiceSession, String>>>,
     voice_task: Option<tokio::task::JoinHandle<()>>,
-    /// Guild we asked to join, and the two halves of the voice handshake.
-    pending_voice: Option<(Id, Id)>,
+    /// Guild (or `None` for DM calls) and voice channel we asked to join.
+    pending_voice: Option<(Option<Id>, Id)>,
     voice_state: Option<VoiceState>,
     voice_server: Option<VoiceServerUpdate>,
     self_mute: bool,
     self_deaf: bool,
     guilds_loaded: bool,
+    last_rate_hits: u64,
 }
 
 impl Net {
@@ -206,6 +207,7 @@ impl Net {
             self_mute: false,
             self_deaf: false,
             guilds_loaded: false,
+            last_rate_hits: 0,
         }
     }
 
@@ -266,6 +268,7 @@ impl Net {
         self.voice_state = None;
         self.voice_server = None;
         self.guilds_loaded = false;
+        self.last_rate_hits = 0;
     }
 
     fn login(&mut self, token: String) {
@@ -670,6 +673,141 @@ impl Net {
                     });
                 }
             }
+            UiCommand::OpenDm { user } => {
+                if let Some(rest) = self.rest.clone() {
+                    let gen = self.current_gen();
+                    let active_gen = self.active_gen.clone();
+                    let evt = self.evt.clone();
+                    let wake = self.wake.clone();
+                    self.spawn_rest(async move {
+                        match rest.open_dm(user).await {
+                            Ok(ch) => {
+                                emit_if_gen(&evt, &wake, &active_gen, gen, UiEvent::DmOpened(ch))
+                            }
+                            Err(e) => emit_if_gen(
+                                &evt,
+                                &wake,
+                                &active_gen,
+                                gen,
+                                UiEvent::Notice(format!("не удалось открыть ЛС: {e}")),
+                            ),
+                        }
+                    });
+                }
+            }
+            UiCommand::FetchRelationships => {
+                if let Some(rest) = self.rest.clone() {
+                    let gen = self.current_gen();
+                    let active_gen = self.active_gen.clone();
+                    let evt = self.evt.clone();
+                    let wake = self.wake.clone();
+                    self.spawn_rest(async move {
+                        match rest.relationships().await {
+                            Ok(list) => emit_if_gen(
+                                &evt,
+                                &wake,
+                                &active_gen,
+                                gen,
+                                UiEvent::Relationships(list),
+                            ),
+                            Err(e) => debug!(%e, "relationships unavailable"),
+                        }
+                    });
+                }
+            }
+            UiCommand::SendFriendRequest { username } => {
+                if let Some(rest) = self.rest.clone() {
+                    let gen = self.current_gen();
+                    let active_gen = self.active_gen.clone();
+                    let evt = self.evt.clone();
+                    let wake = self.wake.clone();
+                    self.spawn_rest(async move {
+                        match rest.send_friend_request(&username).await {
+                            Ok(()) => emit_if_gen(
+                                &evt,
+                                &wake,
+                                &active_gen,
+                                gen,
+                                UiEvent::Notice("Заявка в друзья отправлена".into()),
+                            ),
+                            Err(e) => emit_if_gen(
+                                &evt,
+                                &wake,
+                                &active_gen,
+                                gen,
+                                UiEvent::Notice(format!("не удалось добавить друга: {e}")),
+                            ),
+                        }
+                    });
+                }
+            }
+            UiCommand::AcceptFriend { user } => {
+                if let Some(rest) = self.rest.clone() {
+                    let gen = self.current_gen();
+                    let active_gen = self.active_gen.clone();
+                    let evt = self.evt.clone();
+                    let wake = self.wake.clone();
+                    self.spawn_rest(async move {
+                        match rest.accept_friend_request(user).await {
+                            Ok(()) => {
+                                if let Ok(list) = rest.relationships().await {
+                                    emit_if_gen(
+                                        &evt,
+                                        &wake,
+                                        &active_gen,
+                                        gen,
+                                        UiEvent::Relationships(list),
+                                    );
+                                }
+                                emit_if_gen(
+                                    &evt,
+                                    &wake,
+                                    &active_gen,
+                                    gen,
+                                    UiEvent::Notice("Заявка принята".into()),
+                                );
+                            }
+                            Err(e) => emit_if_gen(
+                                &evt,
+                                &wake,
+                                &active_gen,
+                                gen,
+                                UiEvent::Notice(format!("ошибка принятия заявки: {e}")),
+                            ),
+                        }
+                    });
+                }
+            }
+            UiCommand::RemoveFriend { user } => {
+                if let Some(rest) = self.rest.clone() {
+                    let gen = self.current_gen();
+                    let active_gen = self.active_gen.clone();
+                    let evt = self.evt.clone();
+                    let wake = self.wake.clone();
+                    self.spawn_rest(async move {
+                        match rest.remove_relationship(user).await {
+                            Ok(()) => {
+                                if let Ok(list) = rest.relationships().await {
+                                    emit_if_gen(
+                                        &evt,
+                                        &wake,
+                                        &active_gen,
+                                        gen,
+                                        UiEvent::Relationships(list),
+                                    );
+                                }
+                            }
+                            Err(e) => emit_if_gen(
+                                &evt,
+                                &wake,
+                                &active_gen,
+                                gen,
+                                UiEvent::Notice(format!("не удалось удалить контакт: {e}")),
+                            ),
+                        }
+                    });
+                }
+            }
             UiCommand::FetchMessages { channel, before } => {
                 if let Some(rest) = self.rest.clone() {
                     let gen = self.current_gen();
@@ -858,6 +996,347 @@ impl Net {
                     });
                 }
             }
+            UiCommand::PinMessage {
+                channel,
+                message,
+                pin,
+            } => {
+                if let Some(rest) = self.rest.clone() {
+                    let gen = self.current_gen();
+                    let active_gen = self.active_gen.clone();
+                    let evt = self.evt.clone();
+                    let wake = self.wake.clone();
+                    self.spawn_rest(async move {
+                        let res = if pin {
+                            rest.pin_message(channel, message).await
+                        } else {
+                            rest.unpin_message(channel, message).await
+                        };
+                        match res {
+                            Ok(()) => {
+                                emit_if_gen(
+                                    &evt,
+                                    &wake,
+                                    &active_gen,
+                                    gen,
+                                    UiEvent::Notice(if pin {
+                                        "Сообщение закреплено".into()
+                                    } else {
+                                        "Сообщение откреплено".into()
+                                    }),
+                                );
+                                if let Ok(messages) = rest.pinned_messages(channel).await {
+                                    emit_if_gen(
+                                        &evt,
+                                        &wake,
+                                        &active_gen,
+                                        gen,
+                                        UiEvent::PinnedMessages { channel, messages },
+                                    );
+                                }
+                            }
+                            Err(e) => emit_if_gen(
+                                &evt,
+                                &wake,
+                                &active_gen,
+                                gen,
+                                UiEvent::Notice(format!("pin failed: {e}")),
+                            ),
+                        }
+                    });
+                }
+            }
+            UiCommand::CreateChannel {
+                guild,
+                name,
+                kind,
+                parent_id,
+            } => {
+                if let Some(rest) = self.rest.clone() {
+                    let gen = self.current_gen();
+                    let active_gen = self.active_gen.clone();
+                    let evt = self.evt.clone();
+                    let wake = self.wake.clone();
+                    self.spawn_rest(async move {
+                        match rest.create_channel(guild, &name, kind, parent_id).await {
+                            Ok(ch) => emit_if_gen(
+                                &evt,
+                                &wake,
+                                &active_gen,
+                                gen,
+                                UiEvent::Gateway(Event::ChannelCreate(ch)),
+                            ),
+                            Err(e) => emit_if_gen(
+                                &evt,
+                                &wake,
+                                &active_gen,
+                                gen,
+                                UiEvent::Notice(format!("не удалось создать канал: {e}")),
+                            ),
+                        }
+                    });
+                }
+            }
+            UiCommand::CreateInvite { channel } => {
+                if let Some(rest) = self.rest.clone() {
+                    let gen = self.current_gen();
+                    let active_gen = self.active_gen.clone();
+                    let evt = self.evt.clone();
+                    let wake = self.wake.clone();
+                    self.spawn_rest(async move {
+                        match rest.create_invite(channel).await {
+                            Ok(invite) => {
+                                let url = format!("https://discord.gg/{}", invite.code);
+                                emit_if_gen(
+                                    &evt,
+                                    &wake,
+                                    &active_gen,
+                                    gen,
+                                    UiEvent::InviteCreated(url),
+                                );
+                            }
+                            Err(e) => emit_if_gen(
+                                &evt,
+                                &wake,
+                                &active_gen,
+                                gen,
+                                UiEvent::Notice(format!("не удалось создать приглашение: {e}")),
+                            ),
+                        }
+                    });
+                }
+            }
+            UiCommand::AcceptInvite { code } => {
+                if let Some(rest) = self.rest.clone() {
+                    let gen = self.current_gen();
+                    let active_gen = self.active_gen.clone();
+                    let evt = self.evt.clone();
+                    let wake = self.wake.clone();
+                    self.spawn_rest(async move {
+                        match rest.accept_invite(&code).await {
+                            Ok(invite) => {
+                                if let Some(guild) = invite.guild {
+                                    emit_if_gen(
+                                        &evt,
+                                        &wake,
+                                        &active_gen,
+                                        gen,
+                                        UiEvent::Gateway(Event::GuildCreate(guild)),
+                                    );
+                                }
+                                emit_if_gen(
+                                    &evt,
+                                    &wake,
+                                    &active_gen,
+                                    gen,
+                                    UiEvent::Notice("Вы присоединились к серверу".into()),
+                                );
+                            }
+                            Err(e) => emit_if_gen(
+                                &evt,
+                                &wake,
+                                &active_gen,
+                                gen,
+                                UiEvent::Notice(format!("не удалось войти по приглашению: {e}")),
+                            ),
+                        }
+                    });
+                }
+            }
+            UiCommand::CreateGuild { name } => {
+                if let Some(rest) = self.rest.clone() {
+                    let gen = self.current_gen();
+                    let active_gen = self.active_gen.clone();
+                    let evt = self.evt.clone();
+                    let wake = self.wake.clone();
+                    self.spawn_rest(async move {
+                        match rest.create_guild(&name).await {
+                            Ok(guild) => {
+                                emit_if_gen(
+                                    &evt,
+                                    &wake,
+                                    &active_gen,
+                                    gen,
+                                    UiEvent::Gateway(Event::GuildCreate(guild)),
+                                );
+                                emit_if_gen(
+                                    &evt,
+                                    &wake,
+                                    &active_gen,
+                                    gen,
+                                    UiEvent::Notice("Сервер создан".into()),
+                                );
+                            }
+                            Err(e) => emit_if_gen(
+                                &evt,
+                                &wake,
+                                &active_gen,
+                                gen,
+                                UiEvent::Notice(format!("не удалось создать сервер: {e}")),
+                            ),
+                        }
+                    });
+                }
+            }
+            UiCommand::LeaveGuild { guild } => {
+                if let Some(rest) = self.rest.clone() {
+                    let gen = self.current_gen();
+                    let active_gen = self.active_gen.clone();
+                    let evt = self.evt.clone();
+                    let wake = self.wake.clone();
+                    self.spawn_rest(async move {
+                        match rest.leave_guild(guild).await {
+                            Ok(()) => {
+                                emit_if_gen(
+                                    &evt,
+                                    &wake,
+                                    &active_gen,
+                                    gen,
+                                    UiEvent::Gateway(Event::GuildDelete(guild)),
+                                );
+                                emit_if_gen(
+                                    &evt,
+                                    &wake,
+                                    &active_gen,
+                                    gen,
+                                    UiEvent::Notice("Вы покинули сервер".into()),
+                                );
+                            }
+                            Err(e) => emit_if_gen(
+                                &evt,
+                                &wake,
+                                &active_gen,
+                                gen,
+                                UiEvent::Notice(format!("не удалось покинуть сервер: {e}")),
+                            ),
+                        }
+                    });
+                }
+            }
+            UiCommand::CreateThread {
+                channel,
+                message,
+                name,
+            } => {
+                if let Some(rest) = self.rest.clone() {
+                    let gen = self.current_gen();
+                    let active_gen = self.active_gen.clone();
+                    let evt = self.evt.clone();
+                    let wake = self.wake.clone();
+                    self.spawn_rest(async move {
+                        match rest
+                            .create_thread_from_message(channel, message, &name)
+                            .await
+                        {
+                            Ok(thread) => {
+                                emit_if_gen(
+                                    &evt,
+                                    &wake,
+                                    &active_gen,
+                                    gen,
+                                    UiEvent::Gateway(Event::ThreadCreate(thread)),
+                                );
+                                emit_if_gen(
+                                    &evt,
+                                    &wake,
+                                    &active_gen,
+                                    gen,
+                                    UiEvent::Notice("Ветка создана".into()),
+                                );
+                            }
+                            Err(e) => emit_if_gen(
+                                &evt,
+                                &wake,
+                                &active_gen,
+                                gen,
+                                UiEvent::Notice(format!("не удалось создать ветку: {e}")),
+                            ),
+                        }
+                    });
+                }
+            }
+            UiCommand::SearchMessages {
+                guild,
+                channel,
+                query,
+            } => {
+                if let Some(rest) = self.rest.clone() {
+                    let gen = self.current_gen();
+                    let active_gen = self.active_gen.clone();
+                    let evt = self.evt.clone();
+                    let wake = self.wake.clone();
+                    self.spawn_rest(async move {
+                        let res = match guild {
+                            Some(g) => rest.search_guild_messages(g, Some(channel), &query).await,
+                            None => rest.search_channel_messages(channel, &query).await,
+                        };
+                        match res {
+                            Ok(messages) => emit_if_gen(
+                                &evt,
+                                &wake,
+                                &active_gen,
+                                gen,
+                                UiEvent::SearchResults {
+                                    channel,
+                                    query,
+                                    messages,
+                                },
+                            ),
+                            Err(e) => debug!(%e, "server search unavailable"),
+                        }
+                    });
+                }
+            }
+            UiCommand::SubscribeGuild { guild, channel } => {
+                if let Some(gateway) = &self.gateway {
+                    let _ = gateway.commands.send(GatewayCommand::SubscribeGuild {
+                        guild_id: guild,
+                        channel_id: channel,
+                    });
+                }
+            }
+            UiCommand::AckMessage { channel, message } => {
+                if let Some(rest) = self.rest.clone() {
+                    self.spawn_rest(async move {
+                        let _ = rest.ack_message(channel, message).await;
+                    });
+                }
+            }
+            UiCommand::EditProfile { global_name } => {
+                if let Some(rest) = self.rest.clone() {
+                    let gen = self.current_gen();
+                    let active_gen = self.active_gen.clone();
+                    let evt = self.evt.clone();
+                    let wake = self.wake.clone();
+                    self.spawn_rest(async move {
+                        match rest.edit_profile(&global_name).await {
+                            Ok(user) => {
+                                emit_if_gen(
+                                    &evt,
+                                    &wake,
+                                    &active_gen,
+                                    gen,
+                                    UiEvent::ProfileUpdated(user),
+                                );
+                                emit_if_gen(
+                                    &evt,
+                                    &wake,
+                                    &active_gen,
+                                    gen,
+                                    UiEvent::Notice("Профиль обновлён".into()),
+                                );
+                            }
+                            Err(e) => emit_if_gen(
+                                &evt,
+                                &wake,
+                                &active_gen,
+                                gen,
+                                UiEvent::Notice(format!("не удалось обновить профиль: {e}")),
+                            ),
+                        }
+                    });
+                }
+            }
             UiCommand::FetchGuildMembers { guild } => {
                 if let Some(rest) = self.rest.clone() {
                     let gen = self.current_gen();
@@ -898,6 +1377,13 @@ impl Net {
                         self_deaf: self.self_deaf,
                     });
                 }
+                if guild.is_none() {
+                    if let Some(rest) = self.rest.clone() {
+                        self.spawn_rest(async move {
+                            let _ = rest.ring_dm_call(channel).await;
+                        });
+                    }
+                }
             }
             UiCommand::LeaveVoice { guild } => {
                 self.stop_voice_handshake();
@@ -937,12 +1423,39 @@ impl Net {
                 }
             }
         }
+        if let Some(rest) = &self.rest {
+            let hits = rest.rate_limit_hits();
+            if hits != self.last_rate_hits {
+                self.last_rate_hits = hits;
+                self.emit(UiEvent::RateLimitHits(hits));
+            }
+        }
     }
 
     /// Translate a gateway event, fetching anything the UI will need.
     fn gateway_event(&mut self, event: Event) {
         match &event {
-            Event::Ready(_) => {
+            Event::Ready(ready) => {
+                if !ready.private_channels.is_empty() {
+                    self.emit(UiEvent::Dms(ready.private_channels.clone()));
+                }
+                if !ready.relationships.is_empty() {
+                    self.emit(UiEvent::Relationships(ready.relationships.clone()));
+                }
+                let has_full_guilds = ready.guilds.iter().any(|g| !g.name.is_empty());
+                if has_full_guilds && !self.guilds_loaded {
+                    let mut guilds: Vec<models::Guild> = ready
+                        .guilds
+                        .iter()
+                        .filter(|g| !g.unavailable && !g.name.is_empty())
+                        .cloned()
+                        .collect();
+                    if !guilds.is_empty() {
+                        sort_guilds(&mut guilds);
+                        self.guilds_loaded = true;
+                        self.emit(UiEvent::Guilds(guilds));
+                    }
+                }
                 if !self.guilds_loaded {
                     self.guilds_loaded = true;
                     if let Some(rest) = self.rest.clone() {
@@ -951,8 +1464,11 @@ impl Net {
                         let evt = self.evt.clone();
                         let wake = self.wake.clone();
                         self.spawn_rest(async move {
-                            let (guilds_res, dms_res) =
-                                tokio::join!(rest.guilds(), rest.private_channels());
+                            let (guilds_res, dms_res, rel_res) = tokio::join!(
+                                rest.guilds(),
+                                rest.private_channels(),
+                                rest.relationships()
+                            );
                             if active_gen.load(Ordering::Acquire) != gen {
                                 debug!(gen, "discarding stale Ready bootstrap");
                                 return;
@@ -974,6 +1490,15 @@ impl Net {
                             if let Ok(dms) = dms_res {
                                 emit_if_gen(&evt, &wake, &active_gen, gen, UiEvent::Dms(dms));
                             }
+                            if let Ok(rels) = rel_res {
+                                emit_if_gen(
+                                    &evt,
+                                    &wake,
+                                    &active_gen,
+                                    gen,
+                                    UiEvent::Relationships(rels),
+                                );
+                            }
                         });
                     }
                 }
@@ -987,7 +1512,10 @@ impl Net {
                         self.voice_server = None;
                     } else if self
                         .pending_voice
-                        .map(|(g, _)| state.guild_id == Some(g))
+                        .map(|(g, ch)| match g {
+                            Some(gid) => state.guild_id == Some(gid),
+                            None => state.guild_id.is_none() && state.channel_id == Some(ch),
+                        })
                         .unwrap_or(false)
                     {
                         self.voice_state = Some(state.clone());
@@ -1000,7 +1528,10 @@ impl Net {
             Event::VoiceServerUpdate(update)
                 if self
                     .pending_voice
-                    .map(|(g, _)| update.guild_id == Some(g))
+                    .map(|(g, ch)| match g {
+                        Some(gid) => update.guild_id == Some(gid),
+                        None => update.guild_id.is_none() && update.channel_id == Some(ch),
+                    })
                     .unwrap_or(false) =>
             {
                 self.voice_server = Some(update.clone());
@@ -1013,7 +1544,7 @@ impl Net {
 
     /// Both halves of the voice handshake are in: perform it asynchronously.
     fn try_voice(&mut self) {
-        let (Some((guild_id, _channel)), Some(state), Some(server)) = (
+        let (Some((guild_id, channel_id)), Some(state), Some(server)) = (
             self.pending_voice,
             self.voice_state.clone(),
             self.voice_server.clone(),
@@ -1032,6 +1563,7 @@ impl Net {
 
         let creds = VoiceCredentials {
             guild_id,
+            channel_id,
             user_id: me.id,
             session_id: state.session_id.clone(),
             token: server.token.clone(),
@@ -1267,7 +1799,7 @@ mod tests {
                 username: "me".into(),
                 ..Default::default()
             });
-            net.pending_voice = Some((Id(10), Id(20)));
+            net.pending_voice = Some((Some(Id(10)), Id(20)));
             net.voice_state = Some(VoiceState {
                 guild_id: Some(Id(10)),
                 channel_id: Some(Id(20)),
@@ -1278,6 +1810,7 @@ mod tests {
             net.voice_server = Some(VoiceServerUpdate {
                 token: "voice-token".into(),
                 guild_id: Some(Id(10)),
+                channel_id: None,
                 endpoint: Some("voice.discord.gg:443".into()),
             });
 
@@ -1325,7 +1858,7 @@ mod tests {
                 ..Default::default()
             });
             net.guilds_loaded = true;
-            net.pending_voice = Some((Id(10), Id(20)));
+            net.pending_voice = Some((Some(Id(10)), Id(20)));
             net.voice_state = Some(VoiceState {
                 guild_id: Some(Id(10)),
                 channel_id: Some(Id(20)),
@@ -1336,6 +1869,7 @@ mod tests {
             net.voice_server = Some(VoiceServerUpdate {
                 token: "old-voice-tok".into(),
                 guild_id: Some(Id(10)),
+                channel_id: None,
                 endpoint: Some("old.voice.gg".into()),
             });
             net.auth = Some(AuthClient::new().expect("auth client"));

@@ -504,6 +504,31 @@ pub fn sidebar(
                                 if resp.hovered() {
                                     resp.on_hover_text(label);
                                 }
+                                // Active threads belonging to this text channel.
+                                for thread in channels.iter().filter(|t| {
+                                    matches!(t.kind(), ChannelKind::Thread)
+                                        && t.parent_id == Some(channel.id)
+                                }) {
+                                    let t_label = channel_label(thread, &mut label_buf);
+                                    let (t_resp, t_clicked) = channel_row(
+                                        ui,
+                                        theme,
+                                        t_label,
+                                        RowStyle {
+                                            icon: Icon::Thread,
+                                            selected: selected == Some(thread.id),
+                                            connected: false,
+                                            unread: unread.contains(&thread.id),
+                                            indent: 14.0,
+                                        },
+                                    );
+                                    if t_clicked {
+                                        action.select_channel = Some(thread.id);
+                                    }
+                                    if t_resp.hovered() {
+                                        t_resp.on_hover_text(t_label);
+                                    }
+                                }
                             }
                             ChannelKind::Voice | ChannelKind::Stage => {
                                 if channel

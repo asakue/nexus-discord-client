@@ -40,12 +40,23 @@ pub enum GatewayCommand {
         status: String,
         activity: Option<String>,
     },
-    /// Op 4: join, move or leave a voice channel. `channel_id = None` leaves.
+    /// Op 4: join, move or leave a voice channel. `guild_id = None` is a DM call.
     UpdateVoiceState {
-        guild_id: crate::ids::Id,
+        guild_id: Option<crate::ids::Id>,
         channel_id: Option<crate::ids::Id>,
         self_mute: bool,
         self_deaf: bool,
+    },
+    /// Op 8: request guild members chunk over the gateway.
+    RequestGuildMembers {
+        guild_id: crate::ids::Id,
+        query: String,
+        limit: u16,
+    },
+    /// Op 14: subscribe to a guild's lazy member list / presence updates.
+    SubscribeGuild {
+        guild_id: crate::ids::Id,
+        channel_id: crate::ids::Id,
     },
     Reconnect,
     Shutdown,
@@ -190,6 +201,26 @@ fn coalesce_push(pending: &mut VecDeque<GatewayCommand>, cmd: GatewayCommand) {
                 !matches!(
                     existing,
                     GatewayCommand::UpdateVoiceState { guild_id, .. } if *guild_id == gid
+                )
+            });
+            pending.push_back(cmd);
+        }
+        GatewayCommand::RequestGuildMembers { guild_id, .. } => {
+            let gid = *guild_id;
+            pending.retain(|existing| {
+                !matches!(
+                    existing,
+                    GatewayCommand::RequestGuildMembers { guild_id, .. } if *guild_id == gid
+                )
+            });
+            pending.push_back(cmd);
+        }
+        GatewayCommand::SubscribeGuild { guild_id, .. } => {
+            let gid = *guild_id;
+            pending.retain(|existing| {
+                !matches!(
+                    existing,
+                    GatewayCommand::SubscribeGuild { guild_id, .. } if *guild_id == gid
                 )
             });
             pending.push_back(cmd);
@@ -541,19 +572,30 @@ async fn run_session(
                         let GatewayCommand::UpdateVoiceState { guild_id, channel_id, self_mute, self_deaf } = &cmd else {
                             unreachable!();
                         };
-                        let payload = json!({
-                            "op": 4,
-                            "d": {
-                                "guild_id": guild_id.to_string(),
-                                "channel_id": channel_id.map(|c| c.to_string()),
-                                "self_mute": self_mute,
-                                "self_deaf": self_deaf,
-                                "self_video": false,
-                            }
-                        });
+                        let payload = build_voice_state_payload(*guild_id, *channel_id, *self_mute, *self_deaf);
                         if let Err(e) = write.send(WsMsg::Text(payload.to_string())).await {
                             pending.push_front(cmd);
                             return Ok(Disposition::Resume(format!("voice state send failed: {e}")));
+                        }
+                    }
+                    Some(cmd @ GatewayCommand::RequestGuildMembers { .. }) => {
+                        let GatewayCommand::RequestGuildMembers { guild_id, query, limit } = &cmd else {
+                            unreachable!();
+                        };
+                        let payload = build_request_members_payload(*guild_id, query, *limit);
+                        if let Err(e) = write.send(WsMsg::Text(payload.to_string())).await {
+                            pending.push_front(cmd);
+                            return Ok(Disposition::Resume(format!("request members send failed: {e}")));
+                        }
+                    }
+                    Some(cmd @ GatewayCommand::SubscribeGuild { .. }) => {
+                        let GatewayCommand::SubscribeGuild { guild_id, channel_id } = &cmd else {
+                            unreachable!();
+                        };
+                        let payload = build_subscribe_guild_payload(*guild_id, *channel_id);
+                        if let Err(e) = write.send(WsMsg::Text(payload.to_string())).await {
+                            pending.push_front(cmd);
+                            return Ok(Disposition::Resume(format!("subscribe guild send failed: {e}")));
                         }
                     }
                     Some(cmd @ GatewayCommand::UpdatePresence { .. }) => {
@@ -706,6 +748,132 @@ fn frame_str(frame: &WsMsg) -> Option<Cow<'_, str>> {
     }
 }
 
+fn build_voice_state_payload(
+    guild_id: Option<Id>,
+    channel_id: Option<Id>,
+    self_mute: bool,
+    self_deaf: bool,
+) -> Value {
+    json!({
+        "op": 4,
+        "d": {
+            "guild_id": guild_id.map(|g| g.to_string()),
+            "channel_id": channel_id.map(|c| c.to_string()),
+            "self_mute": self_mute,
+            "self_deaf": self_deaf,
+            "self_video": false,
+        }
+    })
+}
+
+fn build_request_members_payload(guild_id: Id, query: &str, limit: u16) -> Value {
+    json!({
+        "op": 8,
+        "d": {
+            "guild_id": guild_id.to_string(),
+            "query": query,
+            "limit": limit.clamp(1, 100),
+            "presences": true,
+        }
+    })
+}
+
+fn build_subscribe_guild_payload(guild_id: Id, channel_id: Id) -> Value {
+    json!({
+        "op": 14,
+        "d": {
+            "guild_id": guild_id.to_string(),
+            "channels": {
+                channel_id.to_string(): [[0, 99]]
+            }
+        }
+    })
+}
+
+#[derive(Deserialize)]
+struct GuildRoleEventPayload {
+    guild_id: Id,
+    role: models::Role,
+}
+
+#[derive(Deserialize)]
+struct GuildRoleDeletePayload {
+    guild_id: Id,
+    role_id: Id,
+}
+
+#[derive(Deserialize)]
+struct ThreadDeletePayload {
+    id: Id,
+    #[serde(default)]
+    guild_id: Option<Id>,
+    #[serde(default)]
+    parent_id: Option<Id>,
+}
+
+#[derive(Deserialize)]
+struct GuildMembersChunkPayload {
+    guild_id: Id,
+    #[serde(default)]
+    members: Vec<models::GuildMember>,
+    #[serde(default)]
+    presences: Vec<models::PresenceUpdate>,
+}
+
+fn parse_member_list_update(raw: &str) -> Option<models::GuildMembersChunk> {
+    let val: Value = serde_json::from_str(raw).ok()?;
+    let guild_id: Id = serde_json::from_value(val.get("guild_id")?.clone()).ok()?;
+    let ops = val.get("ops")?.as_array()?;
+    let mut members = Vec::new();
+    let mut presences = Vec::new();
+
+    for op in ops {
+        if let Some(items) = op.get("items").and_then(|v| v.as_array()) {
+            for item in items {
+                if let Some(member_val) = item.get("member") {
+                    if let Ok(member) =
+                        serde_json::from_value::<models::GuildMember>(member_val.clone())
+                    {
+                        members.push(member);
+                    }
+                    if let Some(presence_val) = member_val.get("presence") {
+                        if let Ok(presence) =
+                            serde_json::from_value::<models::PresenceUpdate>(presence_val.clone())
+                        {
+                            presences.push(presence);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(item) = op.get("item") {
+            if let Some(member_val) = item.get("member") {
+                if let Ok(member) =
+                    serde_json::from_value::<models::GuildMember>(member_val.clone())
+                {
+                    members.push(member);
+                }
+                if let Some(presence_val) = member_val.get("presence") {
+                    if let Ok(presence) =
+                        serde_json::from_value::<models::PresenceUpdate>(presence_val.clone())
+                    {
+                        presences.push(presence);
+                    }
+                }
+            }
+        }
+    }
+
+    if members.is_empty() && presences.is_empty() {
+        return None;
+    }
+    Some(models::GuildMembersChunk {
+        guild_id,
+        members,
+        presences,
+    })
+}
+
 fn translate(name: &str, raw_d: Option<&RawValue>) -> Option<Event> {
     let raw = raw_d.map(RawValue::get).unwrap_or("null");
 
@@ -724,9 +892,54 @@ fn translate(name: &str, raw_d: Option<&RawValue>) -> Option<Event> {
     Some(match name {
         "GUILD_CREATE" => Event::GuildCreate(de!(models::Guild)),
         "GUILD_DELETE" => Event::GuildDelete(de!(IdOnly).id),
+        "GUILD_MEMBERS_CHUNK" => {
+            let chunk = de!(GuildMembersChunkPayload);
+            Event::GuildMembersChunk(models::GuildMembersChunk {
+                guild_id: chunk.guild_id,
+                members: chunk.members,
+                presences: chunk.presences,
+            })
+        }
+        "GUILD_MEMBER_LIST_UPDATE" => {
+            let chunk = parse_member_list_update(raw)?;
+            Event::GuildMembersChunk(chunk)
+        }
+        "GUILD_ROLE_CREATE" => {
+            let p = de!(GuildRoleEventPayload);
+            Event::GuildRoleCreate {
+                guild_id: p.guild_id,
+                role: p.role,
+            }
+        }
+        "GUILD_ROLE_UPDATE" => {
+            let p = de!(GuildRoleEventPayload);
+            Event::GuildRoleUpdate {
+                guild_id: p.guild_id,
+                role: p.role,
+            }
+        }
+        "GUILD_ROLE_DELETE" => {
+            let p = de!(GuildRoleDeletePayload);
+            Event::GuildRoleDelete {
+                guild_id: p.guild_id,
+                role_id: p.role_id,
+            }
+        }
         "CHANNEL_CREATE" => Event::ChannelCreate(de!(models::Channel)),
         "CHANNEL_UPDATE" => Event::ChannelUpdate(de!(models::Channel)),
         "CHANNEL_DELETE" => Event::ChannelDelete(de!(IdOnly).id),
+        "THREAD_CREATE" => Event::ThreadCreate(de!(models::Channel)),
+        "THREAD_UPDATE" => Event::ThreadUpdate(de!(models::Channel)),
+        "THREAD_DELETE" => {
+            let p = de!(ThreadDeletePayload);
+            Event::ThreadDelete {
+                id: p.id,
+                guild_id: p.guild_id,
+                parent_id: p.parent_id,
+            }
+        }
+        "RELATIONSHIP_ADD" => Event::RelationshipAdd(de!(models::Relationship)),
+        "RELATIONSHIP_REMOVE" => Event::RelationshipRemove { id: de!(IdOnly).id },
         "MESSAGE_CREATE" => Event::MessageCreate(de!(models::Message)),
         "MESSAGE_UPDATE" => Event::MessageUpdate(de!(models::PartialMessage)),
         "MESSAGE_DELETE" => {
@@ -764,6 +977,8 @@ mod tests {
         match command {
             GatewayCommand::UpdatePresence { .. } => "presence",
             GatewayCommand::UpdateVoiceState { .. } => "voice",
+            GatewayCommand::RequestGuildMembers { .. } => "members",
+            GatewayCommand::SubscribeGuild { .. } => "subscribe",
             GatewayCommand::Reconnect => "reconnect",
             GatewayCommand::Shutdown => "shutdown",
         }
@@ -917,7 +1132,7 @@ mod tests {
         coalesce_push(
             &mut pending,
             GatewayCommand::UpdateVoiceState {
-                guild_id: Id(1),
+                guild_id: Some(Id(1)),
                 channel_id: Some(Id(10)),
                 self_mute: false,
                 self_deaf: false,
@@ -926,7 +1141,7 @@ mod tests {
         coalesce_push(
             &mut pending,
             GatewayCommand::UpdateVoiceState {
-                guild_id: Id(2),
+                guild_id: Some(Id(2)),
                 channel_id: Some(Id(20)),
                 self_mute: false,
                 self_deaf: false,
@@ -942,20 +1157,34 @@ mod tests {
         coalesce_push(
             &mut pending,
             GatewayCommand::UpdateVoiceState {
-                guild_id: Id(1),
+                guild_id: Some(Id(1)),
                 channel_id: Some(Id(10)),
                 self_mute: true,
                 self_deaf: false,
             },
         );
+        coalesce_push(
+            &mut pending,
+            GatewayCommand::SubscribeGuild {
+                guild_id: Id(1),
+                channel_id: Id(10),
+            },
+        );
+        coalesce_push(
+            &mut pending,
+            GatewayCommand::SubscribeGuild {
+                guild_id: Id(1),
+                channel_id: Id(11),
+            },
+        );
         coalesce_push(&mut pending, GatewayCommand::Reconnect);
         coalesce_push(&mut pending, GatewayCommand::Reconnect);
 
-        assert_eq!(pending.len(), 4);
+        assert_eq!(pending.len(), 5);
         assert!(matches!(
             &pending[0],
             GatewayCommand::UpdateVoiceState {
-                guild_id: Id(2),
+                guild_id: Some(Id(2)),
                 ..
             }
         ));
@@ -967,12 +1196,74 @@ mod tests {
         assert!(matches!(
             &pending[2],
             GatewayCommand::UpdateVoiceState {
-                guild_id: Id(1),
+                guild_id: Some(Id(1)),
                 self_mute: true,
                 ..
             }
         ));
-        assert!(matches!(&pending[3], GatewayCommand::Reconnect));
+        assert!(matches!(
+            &pending[3],
+            GatewayCommand::SubscribeGuild {
+                guild_id: Id(1),
+                channel_id: Id(11),
+            }
+        ));
+        assert!(matches!(&pending[4], GatewayCommand::Reconnect));
+    }
+
+    #[test]
+    fn translates_lazy_member_list_and_dm_voice_payloads() {
+        let dm_voice = build_voice_state_payload(None, Some(Id(555)), false, true);
+        assert_eq!(dm_voice["op"], 4);
+        assert!(dm_voice["d"]["guild_id"].is_null());
+        assert_eq!(dm_voice["d"]["channel_id"], "555");
+
+        let sub = build_subscribe_guild_payload(Id(10), Id(20));
+        assert_eq!(sub["op"], 14);
+        assert_eq!(sub["d"]["guild_id"], "10");
+        assert_eq!(sub["d"]["channels"]["20"][0][1], 99);
+
+        let list_raw = RawValue::from_string(
+            r#"{
+                "guild_id": "10",
+                "ops": [{
+                    "op": "SYNC",
+                    "items": [
+                        {"group": {"id": "online", "count": 1}},
+                        {"member": {
+                            "user": {"id": "42", "username": "alice"},
+                            "roles": ["7"],
+                            "presence": {"user": {"id": "42"}, "status": "idle"}
+                        }}
+                    ]
+                }]
+            }"#
+            .into(),
+        )
+        .unwrap();
+        match translate("GUILD_MEMBER_LIST_UPDATE", Some(&list_raw)) {
+            Some(Event::GuildMembersChunk(chunk)) => {
+                assert_eq!(chunk.guild_id, Id(10));
+                assert_eq!(chunk.members.len(), 1);
+                assert_eq!(chunk.members[0].user.as_ref().unwrap().username, "alice");
+                assert_eq!(chunk.presences.len(), 1);
+                assert_eq!(chunk.presences[0].status, "idle");
+            }
+            other => panic!("expected GuildMembersChunk, got {other:?}"),
+        }
+
+        let chunk_raw = RawValue::from_string(
+            r#"{"guild_id":"10","members":[{"user":{"id":"99","username":"bob"}}],"presences":[]}"#
+                .into(),
+        )
+        .unwrap();
+        match translate("GUILD_MEMBERS_CHUNK", Some(&chunk_raw)) {
+            Some(Event::GuildMembersChunk(chunk)) => {
+                assert_eq!(chunk.members.len(), 1);
+                assert_eq!(chunk.members[0].user.as_ref().unwrap().id, Id(99));
+            }
+            other => panic!("expected GuildMembersChunk, got {other:?}"),
+        }
     }
 
     #[test]

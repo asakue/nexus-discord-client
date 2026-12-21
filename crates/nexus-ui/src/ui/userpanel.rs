@@ -19,13 +19,17 @@ pub struct UserPanelAction {
     pub set_status: Option<String>,
 }
 
-/// The voice status block: connection state, channel and the call controls.
+/// The voice status block: connection state, channel, live RTT, E2EE status, and call controls.
+#[allow(clippy::too_many_arguments)]
 pub fn voice_block(
     ui: &mut Ui,
     theme: &Theme,
     channel: &str,
     guild: Option<&str>,
     ping_ms: u32,
+    dave_active: bool,
+    dave_version: u16,
+    privacy_code: Option<&str>,
 ) -> UserPanelAction {
     let mut action = UserPanelAction::default();
     let full = ui.available_rect_before_wrap();
@@ -39,14 +43,44 @@ pub fn voice_block(
     );
     ui.add_space(6.0);
     let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::hover());
-    let painter = ui.painter();
-    painter.text(
+    let status_text = if dave_active {
+        "Голос · E2EE"
+    } else if dave_version > 0 {
+        "Голос · DAVE..."
+    } else {
+        "Голос подключён"
+    };
+    let status_rect = Rect::from_min_size(
+        Pos2::new(row.min.x + 10.0, row.min.y + 2.0),
+        Vec2::new((row.width() - 108.0).max(60.0), 16.0),
+    );
+    let status_resp = ui.interact(
+        status_rect,
+        ui.scope_id().with("voice-status-badge"),
+        Sense::hover(),
+    );
+    ui.painter().text(
         Pos2::new(row.min.x + 10.0, row.min.y + 10.0),
         Align2::LEFT_CENTER,
-        "Голос подключён",
+        status_text,
         crate::ui::bold(13.0),
         theme.palette.status_online.0,
     );
+    if status_resp.hovered() {
+        let tip = if dave_active {
+            if let Some(code) = privacy_code {
+                format!("DAVE v{dave_version} (MLS E2EE)\nКод конфиденциальности: {code}")
+            } else {
+                format!("DAVE v{dave_version} (MLS E2EE)")
+            }
+        } else if dave_version > 0 {
+            format!("Согласование DAVE v{dave_version}...")
+        } else {
+            "Транспортное шифрование RTP (без E2EE DAVE)".to_string()
+        };
+        status_resp.on_hover_text(tip);
+    }
+    let painter = ui.painter();
     painter.text(
         Pos2::new(row.min.x + 10.0, row.min.y + 26.0),
         Align2::LEFT_CENTER,

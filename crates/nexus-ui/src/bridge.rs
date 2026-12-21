@@ -1,6 +1,8 @@
 //! The contract between the UI and the networking worker thread.
 
-use nexus_core::models::{Channel, Event, Guild, GuildMember, Message, UploadFile, User};
+use nexus_core::models::{
+    Channel, Event, Guild, GuildMember, Message, Relationship, UploadFile, User,
+};
 use nexus_core::voice::VoiceSession;
 use nexus_core::Id;
 
@@ -30,6 +32,19 @@ pub enum UiCommand {
         guild: Id,
     },
     FetchDms,
+    OpenDm {
+        user: Id,
+    },
+    FetchRelationships,
+    SendFriendRequest {
+        username: String,
+    },
+    AcceptFriend {
+        user: Id,
+    },
+    RemoveFriend {
+        user: Id,
+    },
     FetchMessages {
         channel: Id,
         before: Option<Id>,
@@ -58,6 +73,50 @@ pub enum UiCommand {
     FetchPins {
         channel: Id,
     },
+    PinMessage {
+        channel: Id,
+        message: Id,
+        pin: bool,
+    },
+    CreateChannel {
+        guild: Id,
+        name: String,
+        kind: u8,
+        parent_id: Option<Id>,
+    },
+    CreateInvite {
+        channel: Id,
+    },
+    AcceptInvite {
+        code: String,
+    },
+    CreateGuild {
+        name: String,
+    },
+    LeaveGuild {
+        guild: Id,
+    },
+    CreateThread {
+        channel: Id,
+        message: Id,
+        name: String,
+    },
+    SearchMessages {
+        guild: Option<Id>,
+        channel: Id,
+        query: String,
+    },
+    SubscribeGuild {
+        guild: Id,
+        channel: Id,
+    },
+    AckMessage {
+        channel: Id,
+        message: Id,
+    },
+    EditProfile {
+        global_name: String,
+    },
     FetchGuildMembers {
         guild: Id,
     },
@@ -65,18 +124,18 @@ pub enum UiCommand {
         channel: Id,
     },
     JoinVoice {
-        guild: Id,
+        guild: Option<Id>,
         channel: Id,
     },
     LeaveVoice {
-        guild: Id,
+        guild: Option<Id>,
     },
     SetStatus {
         status: String,
         activity: Option<String>,
     },
     SetSelfMute {
-        guild: Id,
+        guild: Option<Id>,
         mute: bool,
         deaf: bool,
     },
@@ -110,6 +169,16 @@ pub enum UiEvent {
         channels: Vec<Channel>,
     },
     Dms(Vec<Channel>),
+    DmOpened(Channel),
+    Relationships(Vec<Relationship>),
+    InviteCreated(String),
+    SearchResults {
+        channel: Id,
+        query: String,
+        messages: Vec<Message>,
+    },
+    ProfileUpdated(User),
+    RateLimitHits(u64),
     Messages {
         channel: Id,
         messages: Vec<Message>,

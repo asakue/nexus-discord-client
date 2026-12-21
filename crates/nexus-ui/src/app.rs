@@ -13,7 +13,8 @@ use eframe::egui::{
 };
 use nexus_audio::{AudioHandle, EngineConfig};
 use nexus_core::models::{
-    Channel, ConnectionStatus, Event, Guild, GuildMember, Message, UploadFile, User,
+    compute_channel_permissions, permissions, Channel, ConnectionStatus, Event, Guild, GuildMember,
+    Message, Relationship, UploadFile, User,
 };
 use nexus_core::Id;
 use std::collections::{HashMap, HashSet};
@@ -60,6 +61,10 @@ pub struct NexusApp {
     presences: HashMap<Id, discord::Status>,
     guild_voice_states: HashMap<Id, HashMap<Id, Id>>,
     user_cache: HashMap<Id, User>,
+    relationships: Vec<Relationship>,
+    friends_tab: discord::friends::FriendsTab,
+    friends_filter: String,
+    friends_add_username: String,
 
     selected_guild: Option<Id>,
     selected_channel: Option<Id>,
@@ -75,6 +80,7 @@ pub struct NexusApp {
 
     search_query: String,
     focus_search_now: bool,
+    server_search_results: Option<(Id, String, Vec<Message>)>,
     pins_open: bool,
     pins_just_opened: bool,
     pins_cache: HashMap<Id, Vec<Message>>,
@@ -82,6 +88,21 @@ pub struct NexusApp {
     quick_switcher_query: String,
     quick_switcher_focus_pending: bool,
     quick_switcher_index: usize,
+    guild_menu_open: bool,
+    guild_menu_just_opened: bool,
+    confirm_leave_guild: Option<Id>,
+    add_server_open: bool,
+    add_server_tab: usize,
+    add_server_input: String,
+    create_channel_open: bool,
+    create_channel_name: String,
+    create_channel_kind: u8,
+    new_dm_open: bool,
+    new_dm_query: String,
+    create_thread_for: Option<Message>,
+    create_thread_name: String,
+    profile_popout_user: Option<Id>,
+    profile_popout_just_opened: bool,
     preview_image: Option<String>,
 
     themes: ThemeManager,
@@ -94,9 +115,12 @@ pub struct NexusApp {
     participants_dirty: bool,
     fetched_history: HashSet<Id>,
     read_marks_map: HashMap<Id, u64>,
+    last_ack_sent: HashMap<Id, Instant>,
     channel_names_cache: HashMap<Id, String>,
     channel_names_dirty: bool,
     rail_unread_cache: HashMap<Id, u32>,
+    rail_mentions_cache: HashMap<Id, u32>,
+    unread_mentions: HashMap<Id, u32>,
     rail_unread_dirty: bool,
     voice_users_cache: HashMap<Id, Vec<(String, Option<String>, discord::Status)>>,
     voice_users_dirty: bool,
@@ -108,7 +132,8 @@ pub struct NexusApp {
     window_resized_at: Option<Instant>,
     list_state: MessageListState,
     voice: VoiceBarState,
-    voice_pending: Option<(Id, Id)>,
+    voice_pending: Option<(Option<Id>, Id)>,
+    rate_limit_hits: u64,
     show_members: bool,
     muted: bool,
     deafened: bool,
@@ -217,6 +242,10 @@ impl NexusApp {
             presences: HashMap::new(),
             guild_voice_states: HashMap::new(),
             user_cache: HashMap::new(),
+            relationships: Vec::new(),
+            friends_tab: discord::friends::FriendsTab::Online,
+            friends_filter: String::new(),
+            friends_add_username: String::new(),
             selected_guild: None,
             selected_channel: None,
             typing: HashMap::new(),
@@ -230,6 +259,7 @@ impl NexusApp {
             last_typing_sent: Instant::now() - Duration::from_secs(10),
             search_query: String::new(),
             focus_search_now: false,
+            server_search_results: None,
             pins_open: false,
             pins_just_opened: false,
             pins_cache: HashMap::new(),
@@ -237,6 +267,21 @@ impl NexusApp {
             quick_switcher_query: String::new(),
             quick_switcher_focus_pending: false,
             quick_switcher_index: 0,
+            guild_menu_open: false,
+            guild_menu_just_opened: false,
+            confirm_leave_guild: None,
+            add_server_open: false,
+            add_server_tab: 0,
+            add_server_input: String::new(),
+            create_channel_open: false,
+            create_channel_name: String::new(),
+            create_channel_kind: 0,
+            new_dm_open: false,
+            new_dm_query: String::new(),
+            create_thread_for: None,
+            create_thread_name: String::new(),
+            profile_popout_user: None,
+            profile_popout_just_opened: false,
             preview_image: None,
             themes,
             prefs,
@@ -248,9 +293,12 @@ impl NexusApp {
             participants_dirty: true,
             fetched_history: HashSet::new(),
             read_marks_map,
+            last_ack_sent: HashMap::new(),
             channel_names_cache: HashMap::new(),
             channel_names_dirty: true,
             rail_unread_cache: HashMap::new(),
+            rail_mentions_cache: HashMap::new(),
+            unread_mentions: HashMap::new(),
             rail_unread_dirty: true,
             voice_users_cache: HashMap::new(),
             voice_users_dirty: true,
@@ -263,6 +311,7 @@ impl NexusApp {
             list_state: MessageListState::default(),
             voice: VoiceBarState::default(),
             voice_pending: None,
+            rate_limit_hits: 0,
             show_members,
             muted: false,
             deafened: false,
@@ -331,6 +380,8 @@ impl NexusApp {
         self.reaction_picker_for = None;
         self.message_context_menu = None;
         self.pins_open = false;
+        self.guild_menu_open = false;
+        self.profile_popout_user = None;
     }
 
     fn set_read_mark(&mut self, channel: Id, msg_id: u64) -> bool {
@@ -338,16 +389,91 @@ impl NexusApp {
             self.read_marks_map.insert(channel, msg_id);
             self.prefs.read_marks.insert(channel.0.to_string(), msg_id);
             self.unread.remove(&channel);
+            self.unread_mentions.remove(&channel);
             self.rail_unread_dirty = true;
+            let should_ack = self
+                .last_ack_sent
+                .get(&channel)
+                .map(|t| t.elapsed() > Duration::from_secs(3))
+                .unwrap_or(true);
+            if should_ack {
+                self.last_ack_sent.insert(channel, Instant::now());
+                let _ = self.cmd_tx.send(UiCommand::AckMessage {
+                    channel,
+                    message: Id(msg_id),
+                });
+            }
             true
         } else {
             false
         }
     }
 
+    fn is_mention_or_dm(&self, message: &Message) -> bool {
+        let Some(me) = &self.me else {
+            return false;
+        };
+        if message.author.id == me.id {
+            return false;
+        }
+        if message.guild_id.is_none() {
+            return true;
+        }
+        if message.mentions.iter().any(|u| u.id == me.id) {
+            return true;
+        }
+        let my_tag = format!("<@{}>", me.id.0);
+        message.content.contains(&my_tag)
+            || message.content.contains("@everyone")
+            || message.content.contains("@here")
+    }
+
+    fn current_can_send(&self, channel: &Channel) -> bool {
+        let Some(guild_id) = channel.guild_id else {
+            return true;
+        };
+        let Some(me) = &self.me else {
+            return true;
+        };
+        let Some(guild) = self.guilds.iter().find(|g| g.id == guild_id) else {
+            return true;
+        };
+        if guild.roles.is_empty() {
+            return true;
+        }
+        let member_roles: &[Id] = self
+            .guild_members
+            .get(&guild_id)
+            .and_then(|list| {
+                list.iter()
+                    .find(|m| m.user.as_ref().is_some_and(|u| u.id == me.id))
+            })
+            .map(|m| m.roles.as_slice())
+            .unwrap_or(&[]);
+        let perms = compute_channel_permissions(guild, channel, me.id, member_roles);
+        let needed = if matches!(channel.kind(), nexus_core::models::ChannelKind::Thread) {
+            permissions::SEND_MESSAGES_IN_THREADS
+        } else {
+            permissions::SEND_MESSAGES
+        };
+        (perms & needed) != 0
+    }
+
+    fn overlay_modal_open(&self) -> bool {
+        self.quick_switcher_open
+            || self.preview_image.is_some()
+            || self.settings.open
+            || self.add_server_open
+            || self.create_channel_open
+            || self.new_dm_open
+            || self.create_thread_for.is_some()
+            || self.confirm_leave_guild.is_some()
+    }
+
     // ------------------------------------------------------------- events --
 
-    fn poll_events(&mut self) {
+    fn poll_events(&mut self, ctx: &egui::Context) {
+        let window_focused = ctx.input(|i| i.focused);
         let mut had_events = false;
         while let Ok(event) = self.evt_rx.try_recv() {
             had_events = true;
@@ -356,6 +482,7 @@ impl NexusApp {
                     self.cache_user(&user);
                     self.presences.insert(user.id, discord::Status::Online);
                     self.me = Some(user);
+                    self.settings.profile_name_synced = false;
                     self.connection = ConnectionStatus::Ready;
                     self.logging_in = false;
                     self.login_error = None;
@@ -368,6 +495,7 @@ impl NexusApp {
                     self.prefs.save();
                     self.participants_dirty = true;
                     let _ = self.cmd_tx.send(UiCommand::FetchDms);
+                    let _ = self.cmd_tx.send(UiCommand::FetchRelationships);
                 }
                 UiEvent::LoginChallenge(challenge) => {
                     self.logging_in = false;
@@ -411,6 +539,16 @@ impl NexusApp {
                 }
                 UiEvent::GuildChannels { guild, channels } => {
                     let mut sorted = channels;
+                    // Preserve active threads received from GUILD_CREATE / THREAD_CREATE.
+                    if let Some(prev) = self.channels.get(&guild) {
+                        for ch in prev {
+                            if matches!(ch.kind(), nexus_core::models::ChannelKind::Thread)
+                                && !sorted.iter().any(|c| c.id == ch.id)
+                            {
+                                sorted.push(ch.clone());
+                            }
+                        }
+                    }
                     sorted.sort_by_key(|c| (c.position.unwrap_or(0), c.id.0));
                     self.channels.insert(guild, sorted);
                     self.channel_names_dirty = true;
@@ -434,6 +572,50 @@ impl NexusApp {
                     }
                     self.dms = dms;
                     self.channel_names_dirty = true;
+                }
+                UiEvent::DmOpened(ch) => {
+                    for u in &ch.recipients {
+                        self.cache_user(u);
+                    }
+                    let ch_id = ch.id;
+                    match self.dms.iter_mut().find(|d| d.id == ch_id) {
+                        Some(slot) => *slot = ch,
+                        None => self.dms.insert(0, ch),
+                    }
+                    self.selected_guild = None;
+                    self.channel_names_dirty = true;
+                    self.select_channel(ch_id);
+                }
+                UiEvent::Relationships(list) => {
+                    for rel in &list {
+                        if let Some(u) = &rel.user {
+                            self.cache_user(u);
+                        }
+                    }
+                    self.relationships = list;
+                }
+                UiEvent::InviteCreated(url) => {
+                    ctx.copy_text(url.clone());
+                    self.toast(format!("Приглашение скопировано: {url}"));
+                }
+                UiEvent::SearchResults {
+                    channel,
+                    query,
+                    messages,
+                } => {
+                    for m in &messages {
+                        self.cache_user(&m.author);
+                    }
+                    self.server_search_results = Some((channel, query, messages));
+                }
+                UiEvent::ProfileUpdated(user) => {
+                    self.cache_user(&user);
+                    self.me = Some(user);
+                    self.settings.profile_name_synced = false;
+                    self.participants_dirty = true;
+                }
+                UiEvent::RateLimitHits(hits) => {
+                    self.rate_limit_hits = hits;
                 }
                 UiEvent::Messages {
                     channel,
@@ -505,24 +687,34 @@ impl NexusApp {
                     self.filtered_cache_key = None;
                     self.enforce_message_budget(ch);
                 }
-                UiEvent::Gateway(event) => self.handle_gateway(event),
+                UiEvent::Gateway(event) => self.handle_gateway_with_focus(event, window_focused),
                 UiEvent::VoiceReady(session) => {
                     self.voice.connected = true;
                     if let Some((guild, channel)) = self.voice_pending.take() {
-                        self.voice.guild = Some(guild);
+                        self.voice.guild = guild;
                         self.voice.channel = Some(channel);
-                        self.voice.channel_name = self
-                            .channels
-                            .get(&guild)
-                            .and_then(|list| list.iter().find(|c| c.id == channel))
-                            .map(|c| c.label())
-                            .unwrap_or_default();
-                        self.voice.guild_name = self
-                            .guilds
-                            .iter()
-                            .find(|g| g.id == guild)
-                            .map(|g| g.name.clone())
-                            .unwrap_or_default();
+                        if let Some(gid) = guild {
+                            self.voice.channel_name = self
+                                .channels
+                                .get(&gid)
+                                .and_then(|list| list.iter().find(|c| c.id == channel))
+                                .map(|c| c.label())
+                                .unwrap_or_default();
+                            self.voice.guild_name = self
+                                .guilds
+                                .iter()
+                                .find(|g| g.id == gid)
+                                .map(|g| g.name.clone())
+                                .unwrap_or_default();
+                        } else {
+                            self.voice.channel_name = self
+                                .dms
+                                .iter()
+                                .find(|c| c.id == channel)
+                                .map(|c| c.label())
+                                .unwrap_or_else(|| "Звонок".into());
+                            self.voice.guild_name.clear();
+                        }
                     }
                     self.voice_users_dirty = true;
                     self.audio.connect_voice(*session);
@@ -546,13 +738,20 @@ impl NexusApp {
         self.recompute_unread();
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn handle_gateway(&mut self, event: Event) {
+        self.handle_gateway_with_focus(event, true);
+    }
+
+    fn handle_gateway_with_focus(&mut self, event: Event, window_focused: bool) {
         match event {
             Event::Status(status) => self.connection = status,
             Event::MessageCreate(message) => {
                 self.cache_user(&message.author);
                 let ch = message.channel_id;
                 let mid = message.id;
+                let is_ping = self.is_mention_or_dm(&message);
+                let is_active = self.selected_channel == Some(ch) && window_focused;
                 let entry = self.messages.entry(ch).or_default();
                 if !entry.iter().any(|m| m.id == mid) {
                     entry.push(message);
@@ -564,6 +763,15 @@ impl NexusApp {
                 self.update_channel_last_message(ch, mid);
                 if self.selected_channel == Some(ch) {
                     self.set_read_mark(ch, mid.0);
+                } else if is_ping {
+                    *self.unread_mentions.entry(ch).or_insert(0) += 1;
+                    self.rail_unread_dirty = true;
+                }
+                if is_ping && !is_active {
+                    notify_os(
+                        self.prefs.ui.notify_flash && !window_focused,
+                        self.prefs.ui.notify_sound,
+                    );
                 }
                 self.participants_dirty = true;
                 self.filtered_cache_key = None;
@@ -712,7 +920,12 @@ impl NexusApp {
                     return;
                 }
                 let id = guild.id;
-                let channels = guild.channels.clone();
+                let mut channels = guild.channels.clone();
+                for thread in &guild.threads {
+                    if !channels.iter().any(|c| c.id == thread.id) {
+                        channels.push(thread.clone());
+                    }
+                }
                 if !guild.members.is_empty() {
                     for m in &guild.members {
                         if let Some(u) = &m.user {
@@ -738,14 +951,90 @@ impl NexusApp {
                     self.guilds.push(guild);
                 }
                 if !channels.is_empty() {
-                    let mut sorted = channels;
-                    sorted.sort_by_key(|c| (c.position.unwrap_or(0), c.id.0));
-                    self.channels.insert(id, sorted);
+                    channels.sort_by_key(|c| (c.position.unwrap_or(0), c.id.0));
+                    self.channels.insert(id, channels);
                 }
                 self.participants_dirty = true;
                 self.channel_names_dirty = true;
                 self.rail_unread_dirty = true;
                 self.voice_users_dirty = true;
+            }
+            Event::GuildMembersChunk(chunk) => {
+                let entry = self.guild_members.entry(chunk.guild_id).or_default();
+                for member in chunk.members {
+                    if let Some(u) = &member.user {
+                        self.user_cache.insert(u.id, u.clone());
+                        if let Some(slot) = entry
+                            .iter_mut()
+                            .find(|m| m.user.as_ref().is_some_and(|eu| eu.id == u.id))
+                        {
+                            *slot = member;
+                            continue;
+                        }
+                    }
+                    entry.push(member);
+                }
+                for p in chunk.presences {
+                    self.presences.insert(p.user.id, parse_status(&p.status));
+                }
+                self.participants_dirty = true;
+                self.voice_users_dirty = true;
+            }
+            Event::GuildRoleCreate { guild_id, role }
+            | Event::GuildRoleUpdate { guild_id, role } => {
+                if let Some(guild) = self.guilds.iter_mut().find(|g| g.id == guild_id) {
+                    match guild.roles.iter_mut().find(|r| r.id == role.id) {
+                        Some(slot) => *slot = role,
+                        None => guild.roles.push(role),
+                    }
+                }
+                self.participants_dirty = true;
+            }
+            Event::GuildRoleDelete { guild_id, role_id } => {
+                if let Some(guild) = self.guilds.iter_mut().find(|g| g.id == guild_id) {
+                    guild.roles.retain(|r| r.id != role_id);
+                }
+                self.participants_dirty = true;
+            }
+            Event::ThreadCreate(thread) | Event::ThreadUpdate(thread) => {
+                if let Some(guild_id) = thread.guild_id {
+                    let list = self.channels.entry(guild_id).or_default();
+                    match list.iter_mut().find(|c| c.id == thread.id) {
+                        Some(slot) => *slot = thread,
+                        None => list.push(thread),
+                    }
+                }
+                self.channel_names_dirty = true;
+                self.rail_unread_dirty = true;
+            }
+            Event::ThreadDelete { id, guild_id, .. } => {
+                if let Some(gid) = guild_id {
+                    if let Some(list) = self.channels.get_mut(&gid) {
+                        list.retain(|c| c.id != id);
+                    }
+                } else {
+                    for list in self.channels.values_mut() {
+                        list.retain(|c| c.id != id);
+                    }
+                }
+                if self.selected_channel == Some(id) {
+                    self.selected_channel = None;
+                    self.participants_dirty = true;
+                    self.filtered_cache_key = None;
+                }
+                self.channel_names_dirty = true;
+            }
+            Event::RelationshipAdd(rel) => {
+                if let Some(u) = &rel.user {
+                    self.cache_user(u);
+                }
+                match self.relationships.iter_mut().find(|r| r.id == rel.id) {
+                    Some(slot) => *slot = rel,
+                    None => self.relationships.push(rel),
+                }
+            }
+            Event::RelationshipRemove { id } => {
+                self.relationships.retain(|r| r.id != id);
             }
             Event::GuildDelete(id) => {
                 self.guilds.retain(|g| g.id != id);
@@ -811,10 +1100,16 @@ impl NexusApp {
         self.reply_to = None;
         self.editing_message = None;
         self.search_query.clear();
+        self.server_search_results = None;
         self.close_transient_popups();
         self.participants_dirty = true;
         self.filtered_cache_key = None;
         self.mark_read(channel);
+        if let Some(guild) = self.selected_guild {
+            let _ = self
+                .cmd_tx
+                .send(UiCommand::SubscribeGuild { guild, channel });
+        }
         if !self.fetched_history.contains(&channel) {
             self.fetched_history.insert(channel);
             let _ = self.cmd_tx.send(UiCommand::FetchMessages {
@@ -1373,6 +1668,59 @@ impl NexusApp {
             }
         };
 
+        let role_color_for = |guild_opt: Option<Id>,
+                              roles: &[Id],
+                              fallback: Color32|
+         -> (Color32, Vec<(String, Color32)>, i32) {
+            let Some(gid) = guild_opt else {
+                return (fallback, Vec::new(), 0);
+            };
+            let Some(guild) = self.guilds.iter().find(|g| g.id == gid) else {
+                return (fallback, Vec::new(), 0);
+            };
+            let mut matched: Vec<&nexus_core::models::Role> = guild
+                .roles
+                .iter()
+                .filter(|r| r.id != gid && roles.contains(&r.id))
+                .collect();
+            matched.sort_by_key(|r| std::cmp::Reverse(r.position));
+            let top_pos = matched
+                .iter()
+                .find(|r| r.hoist)
+                .map(|r| r.position)
+                .unwrap_or(0);
+            let top_color = matched
+                .iter()
+                .find(|r| r.color != 0)
+                .map(|r| {
+                    let c = r.color;
+                    Color32::from_rgb(
+                        ((c >> 16) & 0xff) as u8,
+                        ((c >> 8) & 0xff) as u8,
+                        (c & 0xff) as u8,
+                    )
+                })
+                .unwrap_or(fallback);
+            let badges: Vec<(String, Color32)> = matched
+                .into_iter()
+                .take(8)
+                .map(|r| {
+                    let c = if r.color != 0 {
+                        Color32::from_rgb(
+                            ((r.color >> 16) & 0xff) as u8,
+                            ((r.color >> 8) & 0xff) as u8,
+                            (r.color & 0xff) as u8,
+                        )
+                    } else {
+                        fallback
+                    };
+                    (r.name.clone(), c)
+                })
+                .collect();
+            (top_color, badges, top_pos)
+        };
+        let mut sort_keys: Vec<(i32, u8)> = Vec::new();
+
         if let Some(guild) = self.selected_guild {
             if let Some(members) = self.guild_members.get(&guild) {
                 for gm in members {
@@ -1389,14 +1737,20 @@ impl NexusApp {
                             .get(&user.id)
                             .copied()
                             .unwrap_or(discord::Status::Offline);
+                        let (color, roles, hoist_pos) =
+                            role_color_for(Some(guild), &gm.roles, user_color_dark(user));
                         self.participants_cache.push(discord::members::Member {
+                            user_id: user.id,
                             name,
-                            color: user_color_dark(user),
+                            handle: user.handle(),
+                            color,
                             avatar: user.avatar_url(96),
                             status,
                             bot: user.bot,
                             is_me: my_id == Some(user.id),
+                            roles,
                         });
+                        sort_keys.push((hoist_pos, u8::from(status == discord::Status::Offline)));
                     }
                     if self.participants_cache.len() >= 150 {
                         break;
@@ -1414,13 +1768,17 @@ impl NexusApp {
                         .copied()
                         .unwrap_or(discord::Status::Online);
                     self.participants_cache.push(discord::members::Member {
+                        user_id: message.author.id,
                         name: message.author.display_name().to_string(),
+                        handle: message.author.handle(),
                         color: user_color_dark(&message.author),
                         avatar: message.author.avatar_url(96),
                         status,
                         bot: message.author.bot,
                         is_me: my_id == Some(message.author.id),
+                        roles: Vec::new(),
                     });
+                    sort_keys.push((0, u8::from(status == discord::Status::Offline)));
                 }
                 if self.participants_cache.len() >= 150 {
                     break;
@@ -1429,15 +1787,31 @@ impl NexusApp {
         }
         if let Some(me) = &self.me {
             if seen.insert(me.id) {
+                let st = parse_status(&self.my_status);
                 self.participants_cache.push(discord::members::Member {
+                    user_id: me.id,
                     name: me.display_name().to_string(),
+                    handle: me.handle(),
                     color: user_color_dark(me),
                     avatar: me.avatar_url(96),
-                    status: parse_status(&self.my_status),
+                    status: st,
                     bot: me.bot,
                     is_me: true,
+                    roles: Vec::new(),
                 });
+                sort_keys.push((0, u8::from(st == discord::Status::Offline)));
             }
+        }
+        if self.participants_cache.len() > 1 {
+            let mut order: Vec<usize> = (0..self.participants_cache.len()).collect();
+            order.sort_by_key(|&i| {
+                let (hoist_pos, is_off) = sort_keys[i];
+                (is_off, std::cmp::Reverse(hoist_pos), i)
+            });
+            let prev = std::mem::take(&mut self.participants_cache);
+            let mut opts: Vec<Option<discord::members::Member>> =
+                prev.into_iter().map(Some).collect();
+            self.participants_cache = order.into_iter().filter_map(|i| opts[i].take()).collect();
         }
     }
 
@@ -1462,12 +1836,23 @@ impl NexusApp {
         }
         self.rail_unread_dirty = false;
         self.rail_unread_cache.clear();
+        self.rail_mentions_cache.clear();
         for (guild, channels) in &self.channels {
-            if channels
-                .iter()
-                .any(|channel| self.unread.contains(&channel.id))
-            {
+            let mut guild_mentions = 0u32;
+            let mut any_unread = false;
+            for channel in channels {
+                if self.unread.contains(&channel.id) {
+                    any_unread = true;
+                }
+                if let Some(&count) = self.unread_mentions.get(&channel.id) {
+                    guild_mentions = guild_mentions.saturating_add(count);
+                }
+            }
+            if any_unread {
                 self.rail_unread_cache.insert(*guild, 1);
+            }
+            if guild_mentions > 0 {
+                self.rail_mentions_cache.insert(*guild, guild_mentions);
             }
         }
     }
@@ -1779,11 +2164,32 @@ impl NexusApp {
                                             .corner_radius(theme.radius(6.0))
                                             .inner_margin(egui::Margin::same(8))
                                             .show(ui, |ui| {
-                                                ui.label(
-                                                    RichText::new(msg.author.display_name())
-                                                        .font(discord::bold(13.0))
-                                                        .color(theme.text_strong()),
-                                                );
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new(msg.author.display_name())
+                                                            .font(discord::bold(13.0))
+                                                            .color(theme.text_strong()),
+                                                    );
+                                                    ui.with_layout(
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            if ui
+                                                                .small_button("Открепить")
+                                                                .clicked()
+                                                            {
+                                                                let _ = self.cmd_tx.send(
+                                                                    UiCommand::PinMessage {
+                                                                        channel: channel_id,
+                                                                        message: msg.id,
+                                                                        pin: false,
+                                                                    },
+                                                                );
+                                                            }
+                                                        },
+                                                    );
+                                                });
                                                 ui.label(
                                                     RichText::new(&msg.content)
                                                         .size(13.0)
@@ -1849,6 +2255,605 @@ impl NexusApp {
             });
     }
 
+    fn draw_guild_menu(&mut self, ctx: &egui::Context, theme: &Theme) {
+        if !self.guild_menu_open {
+            self.guild_menu_just_opened = false;
+            return;
+        }
+        let Some(guild_id) = self.selected_guild else {
+            self.guild_menu_open = false;
+            return;
+        };
+        let just_opened = std::mem::take(&mut self.guild_menu_just_opened);
+        let x = if self.prefs.ui.show_rail {
+            theme.metrics.rail_width + 8.0
+        } else {
+            8.0
+        };
+        let y = discord::titlebar::HEIGHT + theme.metrics.header_height + 4.0;
+        let area_resp = egui::Area::new(egui::Id::unique("nexus-guild-menu"))
+            .fixed_pos(egui::pos2(x, y))
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(theme.floating())
+                    .stroke(Stroke::new(1.0, theme.palette.border.0))
+                    .corner_radius(theme.radius(6.0))
+                    .inner_margin(egui::Margin::same(6))
+                    .show(ui, |ui| {
+                        ui.set_width(216.0);
+                        let item = |ui: &mut Ui, label: &str, danger: bool| -> bool {
+                            let (r, resp) =
+                                ui.allocate_exact_size(Vec2::new(204.0, 28.0), Sense::click());
+                            if resp.hovered() {
+                                ui.painter().rect_filled(
+                                    r,
+                                    theme.radius(4.0),
+                                    if danger {
+                                        theme.palette.danger.alpha(0.18)
+                                    } else {
+                                        theme.overlay(0.08)
+                                    },
+                                );
+                            }
+                            ui.painter().text(
+                                egui::pos2(r.min.x + 10.0, r.center().y),
+                                Align2::LEFT_CENTER,
+                                label,
+                                FontId::proportional(13.0),
+                                if danger {
+                                    theme.palette.danger.0
+                                } else {
+                                    theme.text_strong()
+                                },
+                            );
+                            resp.clicked()
+                        };
+
+                        if item(ui, "Создать приглашение", false) {
+                            let target_ch = self.selected_channel.or_else(|| {
+                                self.channels
+                                    .get(&guild_id)
+                                    .and_then(|list| list.iter().find(|c| c.kind().is_text_like()))
+                                    .map(|c| c.id)
+                            });
+                            if let Some(ch) = target_ch {
+                                let _ = self.cmd_tx.send(UiCommand::CreateInvite { channel: ch });
+                            }
+                            self.guild_menu_open = false;
+                        }
+                        if item(ui, "Создать канал", false) {
+                            self.create_channel_open = true;
+                            self.create_channel_name.clear();
+                            self.create_channel_kind = 0;
+                            self.guild_menu_open = false;
+                        }
+                        if item(ui, "Отметить прочитанным", false) {
+                            let marks: Vec<(Id, u64)> = self
+                                .channels
+                                .get(&guild_id)
+                                .map(|list| {
+                                    list.iter()
+                                        .filter_map(|c| c.last_message_id.map(|m| (c.id, m.0)))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            for (cid, mid) in marks {
+                                self.set_read_mark(cid, mid);
+                            }
+                            self.recompute_unread();
+                            self.guild_menu_open = false;
+                        }
+                        if item(ui, "Копировать ID сервера", false) {
+                            ctx.copy_text(guild_id.0.to_string());
+                            self.toast("ID сервера скопирован");
+                            self.guild_menu_open = false;
+                        }
+                        ui.separator();
+                        if item(ui, "Покинуть сервер", true) {
+                            self.confirm_leave_guild = Some(guild_id);
+                            self.guild_menu_open = false;
+                        }
+                    });
+            })
+            .response;
+        if !just_opened && area_resp.clicked_elsewhere() {
+            self.guild_menu_open = false;
+        }
+    }
+
+    fn draw_user_popout(&mut self, ctx: &egui::Context, theme: &Theme) {
+        let Some(uid) = self.profile_popout_user else {
+            self.profile_popout_just_opened = false;
+            return;
+        };
+        let just_opened = std::mem::take(&mut self.profile_popout_just_opened);
+        let member_info = self
+            .participants_cache
+            .iter()
+            .find(|m| m.user_id == uid)
+            .cloned();
+        let cached_user = self.user_cache.get(&uid).cloned();
+        let name = member_info
+            .as_ref()
+            .map(|m| m.name.clone())
+            .or_else(|| cached_user.as_ref().map(|u| u.display_name().to_string()))
+            .unwrap_or_else(|| format!("Пользователь {}", uid.0));
+        let handle = member_info
+            .as_ref()
+            .map(|m| m.handle.clone())
+            .or_else(|| cached_user.as_ref().map(|u| u.handle()))
+            .unwrap_or_default();
+        let avatar_url = member_info
+            .as_ref()
+            .and_then(|m| m.avatar.clone())
+            .or_else(|| cached_user.as_ref().and_then(|u| u.avatar_url(128)));
+        let status = self
+            .presences
+            .get(&uid)
+            .copied()
+            .unwrap_or(discord::Status::Offline);
+        let roles = member_info.map(|m| m.roles).unwrap_or_default();
+        let is_me = self.me.as_ref().is_some_and(|u| u.id == uid);
+
+        let area_resp = egui::Area::new(egui::Id::unique("nexus-user-popout"))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(theme.floating())
+                    .stroke(Stroke::new(1.0, theme.palette.border.0))
+                    .corner_radius(theme.radius(10.0))
+                    .inner_margin(egui::Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_width(280.0);
+                        ui.horizontal(|ui| {
+                            let (av_r, _) =
+                                ui.allocate_exact_size(Vec2::splat(52.0), Sense::hover());
+                            discord::face(
+                                ui,
+                                av_r,
+                                &name,
+                                discord::name_color(&name),
+                                avatar_url.as_deref(),
+                            );
+                            let dot = egui::pos2(av_r.max.x - 6.0, av_r.max.y - 6.0);
+                            ui.painter().circle_filled(dot, 8.0, theme.floating());
+                            ui.painter().circle_filled(dot, 5.5, status.color(theme));
+                            ui.add_space(10.0);
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    RichText::new(&name)
+                                        .font(discord::bold(16.0))
+                                        .color(theme.text_strong()),
+                                );
+                                if !handle.is_empty() {
+                                    ui.label(
+                                        RichText::new(format!("@{handle}"))
+                                            .size(12.5)
+                                            .color(theme.palette.text_muted.0),
+                                    );
+                                }
+                                ui.label(
+                                    RichText::new(status.label())
+                                        .size(11.5)
+                                        .color(theme.palette.text_faint.0),
+                                );
+                            });
+                        });
+                        if !roles.is_empty() {
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new("РОЛИ")
+                                    .font(discord::bold(11.0))
+                                    .color(theme.palette.text_faint.0),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::splat(4.0);
+                                for (rname, rcol) in &roles {
+                                    egui::Frame::NONE
+                                        .fill(theme.palette.bg_panel.0)
+                                        .stroke(Stroke::new(1.0, *rcol))
+                                        .corner_radius(theme.radius(4.0))
+                                        .inner_margin(egui::Margin::symmetric(6, 2))
+                                        .show(ui, |ui| {
+                                            ui.label(RichText::new(rname).size(11.5).color(*rcol));
+                                        });
+                                }
+                            });
+                        }
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if !is_me && accent_button(ui, theme, "Написать в ЛС", true).clicked()
+                            {
+                                let _ = self.cmd_tx.send(UiCommand::OpenDm { user: uid });
+                                self.profile_popout_user = None;
+                            }
+                            if ui.button("Копировать ID").clicked() {
+                                ctx.copy_text(uid.0.to_string());
+                                self.toast("ID пользователя скопирован");
+                                self.profile_popout_user = None;
+                            }
+                        });
+                    });
+            })
+            .response;
+        if !just_opened && area_resp.clicked_elsewhere() {
+            self.profile_popout_user = None;
+        }
+    }
+
+    fn draw_add_server_modal(&mut self, ctx: &egui::Context, theme: &Theme) {
+        if !self.add_server_open {
+            return;
+        }
+        let screen = ctx.content_rect();
+        let mut close = false;
+        egui::Area::new(egui::Id::unique("nexus-add-server-backdrop"))
+            .fixed_pos(screen.min)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let (bg, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(bg, CornerRadius::ZERO, Color32::from_black_alpha(120));
+                if resp.clicked() {
+                    close = true;
+                }
+            });
+        egui::Area::new(egui::Id::unique("nexus-add-server-modal"))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(theme.floating())
+                    .stroke(Stroke::new(1.0, theme.palette.border.0))
+                    .corner_radius(theme.radius(theme.metrics.radius_modal))
+                    .inner_margin(egui::Margin::same(16))
+                    .show(ui, |ui| {
+                        ui.set_width(380.0);
+                        ui.label(
+                            RichText::new("Добавить сервер")
+                                .font(discord::bold(16.0))
+                                .color(theme.text_strong()),
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            if ui
+                                .selectable_label(self.add_server_tab == 0, "Войти по приглашению")
+                                .clicked()
+                            {
+                                self.add_server_tab = 0;
+                            }
+                            if ui
+                                .selectable_label(self.add_server_tab == 1, "Создать сервер")
+                                .clicked()
+                            {
+                                self.add_server_tab = 1;
+                            }
+                        });
+                        ui.add_space(10.0);
+                        let hint = if self.add_server_tab == 0 {
+                            "https://discord.gg/код или код"
+                        } else {
+                            "Название сервера"
+                        };
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.add_server_input)
+                                .id(egui::Id::unique("nexus-add-server-input"))
+                                .hint_text(hint)
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            let valid = !self.add_server_input.trim().is_empty();
+                            let ok_label = if self.add_server_tab == 0 {
+                                "Присоединиться"
+                            } else {
+                                "Создать"
+                            };
+                            if accent_button(ui, theme, ok_label, valid).clicked() {
+                                let val = self.add_server_input.trim().to_string();
+                                if self.add_server_tab == 0 {
+                                    let _ = self.cmd_tx.send(UiCommand::AcceptInvite { code: val });
+                                } else {
+                                    let _ = self.cmd_tx.send(UiCommand::CreateGuild { name: val });
+                                }
+                                self.add_server_input.clear();
+                                close = true;
+                            }
+                            if ui.button("Отмена").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+            });
+        if close {
+            self.add_server_open = false;
+        }
+    }
+
+    fn draw_create_channel_modal(&mut self, ctx: &egui::Context, theme: &Theme) {
+        if !self.create_channel_open {
+            return;
+        }
+        let Some(guild) = self.selected_guild else {
+            self.create_channel_open = false;
+            return;
+        };
+        let screen = ctx.content_rect();
+        let mut close = false;
+        egui::Area::new(egui::Id::unique("nexus-create-channel-backdrop"))
+            .fixed_pos(screen.min)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let (bg, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(bg, CornerRadius::ZERO, Color32::from_black_alpha(120));
+                if resp.clicked() {
+                    close = true;
+                }
+            });
+        egui::Area::new(egui::Id::unique("nexus-create-channel-modal"))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(theme.floating())
+                    .stroke(Stroke::new(1.0, theme.palette.border.0))
+                    .corner_radius(theme.radius(theme.metrics.radius_modal))
+                    .inner_margin(egui::Margin::same(16))
+                    .show(ui, |ui| {
+                        ui.set_width(360.0);
+                        ui.label(
+                            RichText::new("Создать канал")
+                                .font(discord::bold(16.0))
+                                .color(theme.text_strong()),
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            for (code, label) in
+                                [(0u8, "Текстовый"), (2u8, "Голосовой"), (4u8, "Категория")]
+                            {
+                                if ui
+                                    .selectable_label(self.create_channel_kind == code, label)
+                                    .clicked()
+                                {
+                                    self.create_channel_kind = code;
+                                }
+                            }
+                        });
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.create_channel_name)
+                                .id(egui::Id::unique("nexus-create-channel-input"))
+                                .hint_text("новый-канал")
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            let valid = !self.create_channel_name.trim().is_empty();
+                            if accent_button(ui, theme, "Создать", valid).clicked() {
+                                let _ = self.cmd_tx.send(UiCommand::CreateChannel {
+                                    guild,
+                                    name: self.create_channel_name.trim().to_string(),
+                                    kind: self.create_channel_kind,
+                                    parent_id: None,
+                                });
+                                self.create_channel_name.clear();
+                                close = true;
+                            }
+                            if ui.button("Отмена").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+            });
+        if close {
+            self.create_channel_open = false;
+        }
+    }
+
+    fn draw_new_dm_modal(&mut self, ctx: &egui::Context, theme: &Theme) {
+        if !self.new_dm_open {
+            return;
+        }
+        let screen = ctx.content_rect();
+        let mut close = false;
+        egui::Area::new(egui::Id::unique("nexus-new-dm-backdrop"))
+            .fixed_pos(screen.min)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let (bg, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(bg, CornerRadius::ZERO, Color32::from_black_alpha(120));
+                if resp.clicked() {
+                    close = true;
+                }
+            });
+        let q = self.new_dm_query.trim().to_lowercase();
+        let my_id = self.me.as_ref().map(|u| u.id);
+        let candidates: Vec<(Id, String)> = self
+            .user_cache
+            .values()
+            .filter(|u| Some(u.id) != my_id)
+            .filter(|u| {
+                q.is_empty()
+                    || u.username.to_lowercase().contains(&q)
+                    || u.display_name().to_lowercase().contains(&q)
+                    || u.id.0.to_string().contains(&q)
+            })
+            .take(10)
+            .map(|u| (u.id, format!("{} (@{})", u.display_name(), u.handle())))
+            .collect();
+        let parsed_id = self.new_dm_query.trim().parse::<u64>().ok().map(Id);
+
+        egui::Area::new(egui::Id::unique("nexus-new-dm-modal"))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(theme.floating())
+                    .stroke(Stroke::new(1.0, theme.palette.border.0))
+                    .corner_radius(theme.radius(theme.metrics.radius_modal))
+                    .inner_margin(egui::Margin::same(16))
+                    .show(ui, |ui| {
+                        ui.set_width(380.0);
+                        ui.label(
+                            RichText::new("Новое личное сообщение")
+                                .font(discord::bold(16.0))
+                                .color(theme.text_strong()),
+                        );
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.new_dm_query)
+                                .id(egui::Id::unique("nexus-new-dm-input"))
+                                .hint_text("Имя пользователя или числовой ID")
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.add_space(8.0);
+                        for (uid, label) in &candidates {
+                            if ui.selectable_label(false, label).clicked() {
+                                let _ = self.cmd_tx.send(UiCommand::OpenDm { user: *uid });
+                                close = true;
+                            }
+                        }
+                        if let Some(uid) = parsed_id {
+                            ui.add_space(6.0);
+                            if accent_button(ui, theme, &format!("Открыть ЛС с ID {}", uid.0), true)
+                                .clicked()
+                            {
+                                let _ = self.cmd_tx.send(UiCommand::OpenDm { user: uid });
+                                close = true;
+                            }
+                        }
+                        ui.add_space(8.0);
+                        if ui.button("Отмена").clicked() {
+                            close = true;
+                        }
+                    });
+            });
+        if close {
+            self.new_dm_open = false;
+        }
+    }
+
+    fn draw_create_thread_modal(&mut self, ctx: &egui::Context, theme: &Theme) {
+        let Some(msg) = self.create_thread_for.clone() else {
+            return;
+        };
+        let screen = ctx.content_rect();
+        let mut close = false;
+        egui::Area::new(egui::Id::unique("nexus-create-thread-backdrop"))
+            .fixed_pos(screen.min)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                let (bg, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(bg, CornerRadius::ZERO, Color32::from_black_alpha(120));
+                if resp.clicked() {
+                    close = true;
+                }
+            });
+        egui::Area::new(egui::Id::unique("nexus-create-thread-modal"))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(theme.floating())
+                    .stroke(Stroke::new(1.0, theme.palette.border.0))
+                    .corner_radius(theme.radius(theme.metrics.radius_modal))
+                    .inner_margin(egui::Margin::same(16))
+                    .show(ui, |ui| {
+                        ui.set_width(360.0);
+                        ui.label(
+                            RichText::new("Создать ветку")
+                                .font(discord::bold(16.0))
+                                .color(theme.text_strong()),
+                        );
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.create_thread_name)
+                                .id(egui::Id::unique("nexus-create-thread-input"))
+                                .hint_text("Название ветки")
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            let valid = !self.create_thread_name.trim().is_empty();
+                            if accent_button(ui, theme, "Создать", valid).clicked() {
+                                let _ = self.cmd_tx.send(UiCommand::CreateThread {
+                                    channel: msg.channel_id,
+                                    message: msg.id,
+                                    name: self.create_thread_name.trim().to_string(),
+                                });
+                                self.create_thread_name.clear();
+                                close = true;
+                            }
+                            if ui.button("Отмена").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+            });
+        if close {
+            self.create_thread_for = None;
+        }
+    }
+
+    fn draw_confirm_leave_guild(&mut self, ctx: &egui::Context, theme: &Theme) {
+        let Some(guild_id) = self.confirm_leave_guild else {
+            return;
+        };
+        let guild_name = self
+            .guilds
+            .iter()
+            .find(|g| g.id == guild_id)
+            .map(|g| g.name.clone())
+            .unwrap_or_else(|| "сервер".into());
+        let mut close = false;
+        egui::Area::new(egui::Id::unique("nexus-confirm-leave-modal"))
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(theme.floating())
+                    .stroke(Stroke::new(1.0, theme.palette.border.0))
+                    .corner_radius(theme.radius(theme.metrics.radius_modal))
+                    .inner_margin(egui::Margin::same(16))
+                    .show(ui, |ui| {
+                        ui.set_width(340.0);
+                        ui.label(
+                            RichText::new(format!("Покинуть «{guild_name}»?"))
+                                .font(discord::bold(15.0)),
+                        );
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Покинуть").color(Color32::WHITE),
+                                    )
+                                    .fill(theme.palette.danger.0),
+                                )
+                                .clicked()
+                            {
+                                let _ = self.cmd_tx.send(UiCommand::LeaveGuild { guild: guild_id });
+                                close = true;
+                            }
+                            if ui.button("Отмена").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+            });
+        if close {
+            self.confirm_leave_guild = None;
+        }
+    }
+
     fn draw(&mut self, ui: &mut Ui) {
         self.time += ui.input(|i| i.stable_dt) as f64;
         self.logo_pulse = (self.time as f32 * 1.6).sin() * 0.5 + 0.5;
@@ -1871,8 +2876,7 @@ impl NexusApp {
 
         let m = theme.metrics.clone();
         let mut toggle_members = false;
-        let overlay_blocks_input =
-            self.quick_switcher_open || self.preview_image.is_some() || self.settings.open;
+        let overlay_blocks_input = self.overlay_modal_open();
 
         if !overlay_blocks_input {
             let dropped: Vec<std::path::PathBuf> = ui.input(|i| {
@@ -1885,9 +2889,17 @@ impl NexusApp {
             if !dropped.is_empty() {
                 self.attach_paths(dropped);
             }
+            // Clipboard image paste (Ctrl+V) when composer is active or no modal blocks input.
+            let paste_img = ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::V));
+            if paste_img {
+                if let Some(file) = read_clipboard_image() {
+                    self.pending_files.push(file);
+                    self.toast("Изображение вставлено из буфера обмена");
+                }
+            }
         }
 
-        if self.selected_channel.is_none() {
+        if self.selected_guild.is_some() && self.selected_channel.is_none() {
             if let Some(first) = self
                 .current_channels()
                 .iter()
@@ -1910,14 +2922,13 @@ impl NexusApp {
                 .exact_size(m.rail_width)
                 .resizable(false)
                 .show(ui, |ui| {
-                    let mentions: HashMap<Id, u32> = HashMap::new();
                     let action = discord::rail::rail(
                         ui,
                         &theme,
                         &self.guilds,
                         self.selected_guild,
                         &self.rail_unread_cache,
-                        &mentions,
+                        &self.rail_mentions_cache,
                         ui_prefs.rail_glow,
                     );
                     if let Some(target) = action.select {
@@ -1928,17 +2939,9 @@ impl NexusApp {
                         match target {
                             None => {
                                 self.selected_guild = None;
+                                self.selected_channel = None;
                                 let _ = self.cmd_tx.send(UiCommand::FetchDms);
-                                if let Some(first) = self
-                                    .dms
-                                    .iter()
-                                    .find(|c| c.kind().is_text_like())
-                                    .map(|c| c.id)
-                                {
-                                    self.select_channel(first);
-                                } else {
-                                    self.selected_channel = None;
-                                }
+                                let _ = self.cmd_tx.send(UiCommand::FetchRelationships);
                             }
                             Some(guild_id) => {
                                 self.selected_guild = Some(guild_id);
@@ -1953,10 +2956,16 @@ impl NexusApp {
                         }
                     }
                     if action.add_server {
-                        self.toast("Создание серверов доступно в официальном клиенте");
+                        self.add_server_open = true;
+                        self.add_server_input.clear();
+                        self.close_transient_popups();
                     }
                     if action.explore {
-                        self.toast("Обзор серверов появится позже");
+                        self.quick_switcher_open = true;
+                        self.quick_switcher_query.clear();
+                        self.quick_switcher_focus_pending = true;
+                        self.quick_switcher_index = 0;
+                        self.close_transient_popups();
                     }
                 });
         }
@@ -2029,10 +3038,10 @@ impl NexusApp {
                 }
                 if let Some(id) = action.join_voice {
                     if let Some(guild_id) = self.selected_guild {
-                        self.voice_pending = Some((guild_id, id));
+                        self.voice_pending = Some((Some(guild_id), id));
                         self.toast("Подключаюсь к голосовому каналу…");
                         let _ = self.cmd_tx.send(UiCommand::JoinVoice {
-                            guild: guild_id,
+                            guild: Some(guild_id),
                             channel: id,
                         });
                     }
@@ -2042,15 +3051,28 @@ impl NexusApp {
                     self.participants_dirty = true;
                     self.filtered_cache_key = None;
                     self.close_transient_popups();
+                    let _ = self.cmd_tx.send(UiCommand::FetchRelationships);
                 }
                 if action.create_channel {
-                    self.toast("Каналы создаются в официальном клиенте");
+                    if self.selected_guild.is_some() {
+                        self.create_channel_open = true;
+                        self.create_channel_name.clear();
+                        self.create_channel_kind = 0;
+                        self.close_transient_popups();
+                    } else {
+                        self.new_dm_open = true;
+                        self.new_dm_query.clear();
+                        self.close_transient_popups();
+                    }
                 }
                 if action.new_dm {
-                    self.toast("Личные сообщения открываются в официальном клиенте");
+                    self.new_dm_open = true;
+                    self.new_dm_query.clear();
+                    self.close_transient_popups();
                 }
-                if action.open_guild_menu {
-                    self.toast("Меню сервера появится в следующей сборке");
+                if action.open_guild_menu && self.selected_guild.is_some() {
+                    self.guild_menu_open = !self.guild_menu_open;
+                    self.guild_menu_just_opened = self.guild_menu_open;
                 }
 
                 if bottom_h > 0.0 {
@@ -2063,18 +3085,29 @@ impl NexusApp {
                             .layout(egui::Layout::top_down(egui::Align::Min)),
                     );
                     if self.voice.connected {
+                        let snap = self.audio.snapshot();
+                        let guild_name = if self.voice.guild_name.is_empty() {
+                            None
+                        } else {
+                            Some(self.voice.guild_name.as_str())
+                        };
                         let action = discord::userpanel::voice_block(
                             &mut bottom_ui,
                             &theme,
                             &self.voice.channel_name,
-                            Some(&self.voice.guild_name),
-                            0,
+                            guild_name,
+                            snap.voice_ping_ms,
+                            snap.dave_active,
+                            snap.dave_protocol_version,
+                            snap.dave_privacy_code.as_deref(),
                         );
                         if action.leave_voice {
-                            if let Some(guild_id) = self.voice.guild {
-                                let _ = self.cmd_tx.send(UiCommand::LeaveVoice { guild: guild_id });
-                            }
+                            let _ = self.cmd_tx.send(UiCommand::LeaveVoice {
+                                guild: self.voice.guild,
+                            });
                             self.voice.connected = false;
+                            self.voice.guild = None;
+                            self.voice.channel = None;
                             self.voice_users_dirty = true;
                             self.audio.disconnect_voice();
                         }
@@ -2095,6 +3128,8 @@ impl NexusApp {
                             self.reaction_picker_for = None;
                             self.message_context_menu = None;
                             self.pins_open = false;
+                            self.guild_menu_open = false;
+                            self.profile_popout_user = None;
                         }
                         if action.open_settings {
                             self.settings.open = true;
@@ -2105,9 +3140,9 @@ impl NexusApp {
                         if action.toggle_mute {
                             self.muted = !self.muted;
                             self.audio.set_muted(self.muted);
-                            if let Some(guild) = self.voice.guild {
+                            if self.voice.connected {
                                 let _ = self.cmd_tx.send(UiCommand::SetSelfMute {
-                                    guild,
+                                    guild: self.voice.guild,
                                     mute: self.muted,
                                     deaf: self.deafened,
                                 });
@@ -2116,9 +3151,9 @@ impl NexusApp {
                         if action.toggle_deafen {
                             self.deafened = !self.deafened;
                             self.audio.set_deafened(self.deafened);
-                            if let Some(guild) = self.voice.guild {
+                            if self.voice.connected {
                                 let _ = self.cmd_tx.send(UiCommand::SetSelfMute {
-                                    guild,
+                                    guild: self.voice.guild,
                                     mute: self.muted,
                                     deaf: self.deafened,
                                 });
@@ -2144,7 +3179,7 @@ impl NexusApp {
         self.ensure_channel_names();
 
         // ---- members ----
-        if self.show_members {
+        if self.show_members && self.selected_channel.is_some() {
             egui::Panel::right("nexus-members")
                 .frame(egui::Frame::NONE)
                 .exact_size(m.member_width)
@@ -2152,18 +3187,19 @@ impl NexusApp {
                 .show(ui, |ui| {
                     if self.participants_cache.is_empty() {
                         discord::members::empty_members(ui, &theme);
-                    } else {
-                        discord::members::members(
-                            ui,
-                            &theme,
-                            &self.participants_cache,
-                            ui_prefs.show_member_groups,
-                        );
+                    } else if let Some(uid) = discord::members::members(
+                        ui,
+                        &theme,
+                        &self.participants_cache,
+                        ui_prefs.show_member_groups,
+                    ) {
+                        self.profile_popout_user = Some(uid);
+                        self.profile_popout_just_opened = true;
                     }
                 });
         }
 
-        // ---- chat ----
+        // ---- chat or Friends view ----
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)
             .show(ui, |ui| {
@@ -2173,6 +3209,30 @@ impl NexusApp {
                     theme.palette.bg_chat.0,
                 );
                 let Some(channel) = self.current_channel().cloned() else {
+                    if self.selected_guild.is_none() {
+                        let f_act = discord::friends::friends_view(
+                            ui,
+                            &theme,
+                            &self.relationships,
+                            &self.presences,
+                            &mut self.friends_tab,
+                            &mut self.friends_filter,
+                            &mut self.friends_add_username,
+                        );
+                        if let Some(uid) = f_act.open_dm {
+                            let _ = self.cmd_tx.send(UiCommand::OpenDm { user: uid });
+                        }
+                        if let Some(uid) = f_act.accept_friend {
+                            let _ = self.cmd_tx.send(UiCommand::AcceptFriend { user: uid });
+                        }
+                        if let Some(uid) = f_act.remove_friend {
+                            let _ = self.cmd_tx.send(UiCommand::RemoveFriend { user: uid });
+                        }
+                        if let Some(username) = f_act.send_request {
+                            let _ = self.cmd_tx.send(UiCommand::SendFriendRequest { username });
+                        }
+                        return;
+                    }
                     ui.centered_and_justified(|ui| {
                         ui.vertical_centered(|ui| {
                             ui.label(
@@ -2263,9 +3323,29 @@ impl NexusApp {
                     }
                     if header.clear_search {
                         self.search_query.clear();
+                        self.server_search_results = None;
+                    }
+                    if header.call_dm {
+                        self.voice_pending = Some((None, channel_id));
+                        self.toast("Начинаю голосовой звонок…");
+                        let _ = self.cmd_tx.send(UiCommand::JoinVoice {
+                            guild: None,
+                            channel: channel_id,
+                        });
+                    }
+                    if header.submit_search {
+                        let q = self.search_query.trim().to_string();
+                        if !q.is_empty() {
+                            let _ = self.cmd_tx.send(UiCommand::SearchMessages {
+                                guild: channel.guild_id,
+                                channel: channel_id,
+                                query: q,
+                            });
+                        }
                     }
                 }
 
+                let can_send = self.current_can_send(&channel);
                 {
                     let mut composer_ui = ui.new_child(
                         egui::UiBuilder::new()
@@ -2287,6 +3367,7 @@ impl NexusApp {
                                 &self.pending_files,
                                 &mut self.emoji_picker_open,
                                 overlay_blocks_input,
+                                can_send,
                             );
                             if action.toggle_emoji_picker && self.emoji_picker_open {
                                 self.status_menu_open = false;
@@ -2377,11 +3458,20 @@ impl NexusApp {
                     );
                     body_ui.set_clip_rect(body_rect);
                     let empty_msgs: &[Message] = &[];
-                    let all_msgs: &[Message] = self
-                        .messages
-                        .get(&channel_id)
-                        .map(Vec::as_slice)
-                        .unwrap_or(empty_msgs);
+                    let server_hits = if is_filtered {
+                        self.server_search_results
+                            .as_ref()
+                            .filter(|(cid, q, _)| *cid == channel_id && q.trim() == q_trimmed)
+                            .map(|(_, _, list)| list.as_slice())
+                    } else {
+                        None
+                    };
+                    let all_msgs: &[Message] = server_hits.unwrap_or_else(|| {
+                        self.messages
+                            .get(&channel_id)
+                            .map(Vec::as_slice)
+                            .unwrap_or(empty_msgs)
+                    });
                     let empty_typing: &[(String, Instant)] = &[];
                     let typing: &[(String, Instant)] = self
                         .typing
@@ -2390,15 +3480,22 @@ impl NexusApp {
                         .unwrap_or(empty_typing);
 
                     if is_filtered {
+                        let count = if server_hits.is_some() {
+                            all_msgs.len()
+                        } else {
+                            self.filtered_indices.len()
+                        };
+                        let label = if server_hits.is_some() {
+                            format!("Результаты поиска Discord: {count}")
+                        } else {
+                            format!("Найдено сообщений (локально): {count} · Enter для поиска на сервере")
+                        };
                         body_ui.horizontal(|ui| {
                             ui.add_space(m.padding_chat);
                             ui.label(
-                                RichText::new(format!(
-                                    "Найдено сообщений: {}",
-                                    self.filtered_indices.len()
-                                ))
-                                .size(12.0)
-                                .color(theme.palette.accent.0),
+                                RichText::new(label)
+                                    .size(12.0)
+                                    .color(theme.palette.accent.0),
                             );
                         });
                     }
@@ -2407,7 +3504,7 @@ impl NexusApp {
                         &theme,
                         self.me.as_ref(),
                         all_msgs,
-                        if is_filtered {
+                        if is_filtered && server_hits.is_none() {
                             Some(self.filtered_indices.as_slice())
                         } else {
                             None
@@ -2450,6 +3547,22 @@ impl NexusApp {
                         remove,
                     });
                 }
+                if let Some((msg_id, pin)) = msg_action.toggle_pin {
+                    let _ = self.cmd_tx.send(UiCommand::PinMessage {
+                        channel: channel_id,
+                        message: msg_id,
+                        pin,
+                    });
+                }
+                if let Some(msg) = msg_action.create_thread {
+                    self.create_thread_name.clear();
+                    self.create_thread_for = Some(msg);
+                    self.close_transient_popups();
+                }
+                if let Some(uid) = msg_action.open_user_profile {
+                    self.profile_popout_user = Some(uid);
+                    self.profile_popout_just_opened = true;
+                }
                 if let Some(url) = msg_action.preview_image {
                     self.preview_image = Some(url);
                     self.close_transient_popups();
@@ -2470,6 +3583,13 @@ impl NexusApp {
                 self.draw_pins_modal(ui.ctx(), &theme, channel_id);
             });
 
+        self.draw_guild_menu(ui.ctx(), &theme);
+        self.draw_user_popout(ui.ctx(), &theme);
+        self.draw_add_server_modal(ui.ctx(), &theme);
+        self.draw_create_channel_modal(ui.ctx(), &theme);
+        self.draw_new_dm_modal(ui.ctx(), &theme);
+        self.draw_create_thread_modal(ui.ctx(), &theme);
+        self.draw_confirm_leave_guild(ui.ctx(), &theme);
         self.draw_quick_switcher(ui.ctx(), &theme);
         self.draw_image_lightbox(ui.ctx(), &theme);
 
@@ -2492,22 +3612,37 @@ impl NexusApp {
         self.presences.clear();
         self.guild_voice_states.clear();
         self.user_cache.clear();
+        self.relationships.clear();
+        self.friends_filter.clear();
+        self.friends_add_username.clear();
         self.typing.clear();
         self.unread.clear();
+        self.unread_mentions.clear();
+        self.last_ack_sent.clear();
         self.fetched_history.clear();
         self.participants_cache.clear();
         self.participants_dirty = true;
         self.channel_names_cache.clear();
         self.channel_names_dirty = true;
         self.rail_unread_cache.clear();
+        self.rail_mentions_cache.clear();
         self.rail_unread_dirty = true;
         self.voice_users_cache.clear();
         self.voice_users_dirty = true;
         self.filtered_indices.clear();
         self.filtered_cache_key = None;
+        self.server_search_results = None;
         self.pins_cache.clear();
         self.close_transient_popups();
+        self.add_server_open = false;
+        self.create_channel_open = false;
+        self.new_dm_open = false;
+        self.create_thread_for = None;
+        self.confirm_leave_guild = None;
+        self.rate_limit_hits = 0;
         self.settings.open = false;
+        self.settings.profile_name_synced = false;
+        self.settings.profile_name_draft.clear();
         self.settings.devices_loaded = false;
         self.settings.devices_gen = 0;
         self.settings.devices_refresh_requested = false;
@@ -2534,7 +3669,7 @@ impl NexusApp {
 
     fn render(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        self.poll_events();
+        self.poll_events(&ctx);
         self.tick_background(&ctx);
 
         let screen_size = ctx.content_rect().size();
@@ -2612,9 +3747,9 @@ impl NexusApp {
             if mute_key {
                 self.muted = !self.muted;
                 self.audio.set_muted(self.muted);
-                if let Some(guild) = self.voice.guild {
+                if self.voice.connected {
                     let _ = self.cmd_tx.send(UiCommand::SetSelfMute {
-                        guild,
+                        guild: self.voice.guild,
                         mute: self.muted,
                         deaf: self.deafened,
                     });
@@ -2623,9 +3758,9 @@ impl NexusApp {
             if deafen_key {
                 self.deafened = !self.deafened;
                 self.audio.set_deafened(self.deafened);
-                if let Some(guild) = self.voice.guild {
+                if self.voice.connected {
                     let _ = self.cmd_tx.send(UiCommand::SetSelfMute {
-                        guild,
+                        guild: self.voice.guild,
                         mute: self.muted,
                         deaf: self.deafened,
                     });
@@ -2658,9 +3793,37 @@ impl NexusApp {
                 if consume_esc() {
                     self.settings.open = false;
                 }
+            } else if self.confirm_leave_guild.is_some() {
+                if consume_esc() {
+                    self.confirm_leave_guild = None;
+                }
+            } else if self.create_thread_for.is_some() {
+                if consume_esc() {
+                    self.create_thread_for = None;
+                }
+            } else if self.new_dm_open {
+                if consume_esc() {
+                    self.new_dm_open = false;
+                }
+            } else if self.create_channel_open {
+                if consume_esc() {
+                    self.create_channel_open = false;
+                }
+            } else if self.add_server_open {
+                if consume_esc() {
+                    self.add_server_open = false;
+                }
             } else if self.quick_switcher_open {
                 if consume_esc() {
                     self.quick_switcher_open = false;
+                }
+            } else if self.profile_popout_user.is_some() {
+                if consume_esc() {
+                    self.profile_popout_user = None;
+                }
+            } else if self.guild_menu_open {
+                if consume_esc() {
+                    self.guild_menu_open = false;
                 }
             } else if self.pins_open {
                 if consume_esc() {
@@ -2691,6 +3854,7 @@ impl NexusApp {
 
         let mut logout = false;
         let mut theme_changed = false;
+        let mut edit_profile = None;
         if self.settings.open {
             let theme = self.themes.active_theme().clone();
             let mut args = discord::settings::Args {
@@ -2702,8 +3866,13 @@ impl NexusApp {
                 connection: &self.connection,
                 logout: &mut logout,
                 theme_changed: &mut theme_changed,
+                edit_profile: &mut edit_profile,
+                rate_limit_hits: self.rate_limit_hits,
             };
             theme_changed |= discord::settings::window(&ctx, &mut self.settings, &mut args);
+        }
+        if let Some(global_name) = edit_profile {
+            let _ = self.cmd_tx.send(UiCommand::EditProfile { global_name });
         }
         if theme_changed {
             self.themes.active_theme().apply(&ctx);
@@ -2953,6 +4122,120 @@ fn pick_files_dialog() -> Vec<std::path::PathBuf> {
     Vec::new()
 }
 
+#[cfg(target_os = "windows")]
+fn read_clipboard_image() -> Option<UploadFile> {
+    use std::ffi::c_void;
+    const CF_DIB: u32 = 8;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn IsClipboardFormatAvailable(format: u32) -> i32;
+        fn OpenClipboard(hwnd: *mut c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn GetClipboardData(format: u32) -> *mut c_void;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GlobalLock(hmem: *mut c_void) -> *mut u8;
+        fn GlobalUnlock(hmem: *mut c_void) -> i32;
+        fn GlobalSize(hmem: *mut c_void) -> usize;
+    }
+
+    if unsafe { IsClipboardFormatAvailable(CF_DIB) } == 0 {
+        return None;
+    }
+    if unsafe { OpenClipboard(std::ptr::null_mut()) } == 0 {
+        return None;
+    }
+    let dib = unsafe {
+        let handle = GetClipboardData(CF_DIB);
+        if handle.is_null() {
+            CloseClipboard();
+            return None;
+        }
+        let size = GlobalSize(handle);
+        let ptr = GlobalLock(handle);
+        let data = if !ptr.is_null() && size >= 40 {
+            Some(std::slice::from_raw_parts(ptr, size).to_vec())
+        } else {
+            None
+        };
+        if !ptr.is_null() {
+            GlobalUnlock(handle);
+        }
+        CloseClipboard();
+        data?
+    };
+    // Prepend 14-byte BITMAPFILEHEADER so `image` decodes the DIB as BMP cleanly.
+    let header_size = u32::from_le_bytes([dib[0], dib[1], dib[2], dib[3]]) as usize;
+    let total_size = 14u32.saturating_add(dib.len() as u32);
+    let data_offset = 14u32.saturating_add(header_size as u32);
+    let mut bmp = Vec::with_capacity(14 + dib.len());
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&total_size.to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&data_offset.to_le_bytes());
+    bmp.extend_from_slice(&dib);
+
+    let img = image::load_from_memory_with_format(&bmp, image::ImageFormat::Bmp).ok()?;
+    let mut png = Vec::new();
+    img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .ok()?;
+    Some(UploadFile {
+        filename: "clipboard.png".into(),
+        bytes: png,
+        content_type: "image/png".into(),
+    })
+}
+
+#[cfg(not(target_os = "windows"))]
+fn read_clipboard_image() -> Option<UploadFile> {
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn notify_os(flash: bool, sound: bool) {
+    use std::ffi::c_void;
+    #[repr(C)]
+    struct FlashWInfo {
+        cb_size: u32,
+        hwnd: *mut c_void,
+        dw_flags: u32,
+        u_count: u32,
+        dw_timeout: u32,
+    }
+    const FLASHW_ALL: u32 = 3;
+    const FLASHW_TIMERNOFG: u32 = 12;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn GetActiveWindow() -> *mut c_void;
+        fn FlashWindowEx(pfwi: *mut FlashWInfo) -> i32;
+        fn MessageBeep(u_type: u32) -> i32;
+    }
+    if sound {
+        unsafe {
+            MessageBeep(0);
+        }
+    }
+    if flash {
+        let hwnd = unsafe { GetActiveWindow() };
+        if !hwnd.is_null() {
+            let mut info = FlashWInfo {
+                cb_size: std::mem::size_of::<FlashWInfo>() as u32,
+                hwnd,
+                dw_flags: FLASHW_ALL | FLASHW_TIMERNOFG,
+                u_count: 3,
+                dw_timeout: 0,
+            };
+            unsafe {
+                FlashWindowEx(&mut info);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn notify_os(_flash: bool, _sound: bool) {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3058,6 +4341,10 @@ mod tests {
             presences,
             guild_voice_states: HashMap::new(),
             user_cache: HashMap::new(),
+            relationships: Vec::new(),
+            friends_tab: discord::friends::FriendsTab::Online,
+            friends_filter: String::new(),
+            friends_add_username: String::new(),
             selected_guild: Some(guild_id),
             selected_channel: Some(Id(101)),
             typing: HashMap::new(),
@@ -3071,6 +4358,7 @@ mod tests {
             last_typing_sent: Instant::now() - Duration::from_secs(10),
             search_query: String::new(),
             focus_search_now: false,
+            server_search_results: None,
             pins_open: false,
             pins_just_opened: false,
             pins_cache: HashMap::new(),
@@ -3078,6 +4366,21 @@ mod tests {
             quick_switcher_query: String::new(),
             quick_switcher_focus_pending: false,
             quick_switcher_index: 0,
+            guild_menu_open: false,
+            guild_menu_just_opened: false,
+            confirm_leave_guild: None,
+            add_server_open: false,
+            add_server_tab: 0,
+            add_server_input: String::new(),
+            create_channel_open: false,
+            create_channel_name: String::new(),
+            create_channel_kind: 0,
+            new_dm_open: false,
+            new_dm_query: String::new(),
+            create_thread_for: None,
+            create_thread_name: String::new(),
+            profile_popout_user: None,
+            profile_popout_just_opened: false,
             preview_image: None,
             themes,
             prefs,
@@ -3089,9 +4392,12 @@ mod tests {
             participants_dirty: true,
             fetched_history: HashSet::new(),
             read_marks_map: HashMap::new(),
+            last_ack_sent: HashMap::new(),
             channel_names_cache: HashMap::new(),
             channel_names_dirty: true,
             rail_unread_cache: HashMap::new(),
+            rail_mentions_cache: HashMap::new(),
+            unread_mentions: HashMap::new(),
             rail_unread_dirty: true,
             voice_users_cache: HashMap::new(),
             voice_users_dirty: true,
@@ -3104,6 +4410,7 @@ mod tests {
             list_state: MessageListState::default(),
             voice: VoiceBarState::default(),
             voice_pending: None,
+            rate_limit_hits: 0,
             show_members: true,
             muted: false,
             deafened: false,
@@ -3725,5 +5032,128 @@ mod tests {
             !app.participants_cache.iter().any(|m| m.name == "dm_author"),
             "clicking Друзья should invalidate participants_cache"
         );
+    }
+
+    #[test]
+    fn mentions_permissions_roles_modals_and_popout_invariants() {
+        let ctx = egui::Context::default();
+        let (mut app, _rx) = test_app(&ctx);
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1200.0, 800.0));
+
+        // 1. Mention in background channel increments rail mention badge and clears on read.
+        app.handle_gateway_with_focus(
+            Event::MessageCreate(Message {
+                id: Id(700),
+                channel_id: Id(102),
+                guild_id: Some(Id(10)),
+                author: User {
+                    id: Id(2),
+                    username: "bob".into(),
+                    ..Default::default()
+                },
+                content: "hey <@1>!".into(),
+                ..Default::default()
+            }),
+            false,
+        );
+        app.ensure_rail_unread();
+        assert_eq!(app.rail_mentions_cache.get(&Id(10)), Some(&1));
+        app.select_channel(Id(102));
+        app.ensure_rail_unread();
+        assert!(!app.rail_mentions_cache.contains_key(&Id(10)));
+
+        // 2. Role color + hoist sorting applied to participants_cache.
+        if let Some(g) = app.guilds.iter_mut().find(|g| g.id == Id(10)) {
+            g.roles.push(nexus_core::models::Role {
+                id: Id(10),
+                name: "@everyone".into(),
+                permissions: permissions::VIEW_CHANNEL,
+                ..Default::default()
+            });
+            g.roles.push(nexus_core::models::Role {
+                id: Id(50),
+                name: "Admin".into(),
+                color: 0xFF00AA,
+                hoist: true,
+                position: 5,
+                permissions: 0,
+            });
+        }
+        if let Some(members) = app.guild_members.get_mut(&Id(10)) {
+            members[0].roles.push(Id(50));
+        }
+        app.participants_dirty = true;
+        app.ensure_participants(true);
+        let bob = app
+            .participants_cache
+            .iter()
+            .find(|m| m.user_id == Id(2))
+            .unwrap();
+        assert_eq!(bob.color, Color32::from_rgb(0xFF, 0x00, 0xAA));
+        assert_eq!(bob.roles[0].0, "Admin");
+
+        // 3. Permissions gating blocks composer when @everyone lacks SEND_MESSAGES.
+        let ch_ro = Channel {
+            id: Id(102),
+            guild_id: Some(Id(10)),
+            kind_code: 0,
+            ..Default::default()
+        };
+        assert!(!app.current_can_send(&ch_ro));
+
+        // 4. Esc priority closes new modals cleanly (Add Server, Create Channel, New DM, User Popout).
+        app.add_server_open = true;
+        let _ = run_app(
+            &ctx,
+            key_input(screen, egui::Key::Escape, egui::Modifiers::NONE),
+            &mut app,
+        );
+        assert!(!app.add_server_open);
+
+        app.create_channel_open = true;
+        let _ = run_app(
+            &ctx,
+            key_input(screen, egui::Key::Escape, egui::Modifiers::NONE),
+            &mut app,
+        );
+        assert!(!app.create_channel_open);
+
+        app.new_dm_open = true;
+        let _ = run_app(
+            &ctx,
+            key_input(screen, egui::Key::Escape, egui::Modifiers::NONE),
+            &mut app,
+        );
+        assert!(!app.new_dm_open);
+
+        app.profile_popout_user = Some(Id(2));
+        app.profile_popout_just_opened = false;
+        let _ = run_app(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            &mut app,
+        );
+        let _ = run_app(
+            &ctx,
+            key_input(screen, egui::Key::Escape, egui::Modifiers::NONE),
+            &mut app,
+        );
+        assert!(app.profile_popout_user.is_none());
+
+        // 5. Home tab with no DM selected renders Friends view cleanly.
+        app.selected_guild = None;
+        app.selected_channel = None;
+        let out = run_app(
+            &ctx,
+            egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            &mut app,
+        );
+        assert!(!out.shapes.is_empty());
     }
 }

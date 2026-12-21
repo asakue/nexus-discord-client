@@ -146,6 +146,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_schema_version() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Palette {
@@ -353,6 +357,8 @@ impl Default for Effects {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
 pub struct Theme {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
     pub name: String,
     pub author: String,
     pub dark: bool,
@@ -523,6 +529,7 @@ impl Theme {
 impl Theme {
     pub fn new(name: &str, dark: bool, palette: Palette) -> Self {
         Theme {
+            schema_version: default_schema_version(),
             name: name.to_string(),
             author: "nexus".into(),
             dark,
@@ -531,6 +538,16 @@ impl Theme {
             metrics: Metrics::default(),
             effects: Effects::default(),
         }
+    }
+
+    /// Export this theme as a standalone TOML file.
+    pub fn export_to_path(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        std::fs::write(path, self.to_toml())
     }
 
     /// Brightest text colour of the theme (Discord's `#f2f3f5` on dark).
@@ -1191,6 +1208,53 @@ impl ThemeManager {
         self.active = self.active.min(self.themes.len().saturating_sub(1));
         Some(std::fs::remove_file(path))
     }
+
+    /// Import a theme TOML file into the theme directory and select it.
+    pub fn import_from_path(&mut self, src: &Path) -> Result<String, String> {
+        let content = std::fs::read_to_string(src).map_err(|e| e.to_string())?;
+        let mut theme = Theme::from_toml(&content)?;
+        theme.builtin = false;
+        if theme.name.trim().is_empty() {
+            theme.name = src
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "Imported".into());
+        }
+        self.ensure_dir();
+        let dest = self.dir.join(format!("{}.toml", slug(&theme.name)));
+        std::fs::write(&dest, theme.to_toml()).map_err(|e| e.to_string())?;
+        let name = theme.name.clone();
+        match self.themes.iter().position(|t| t.name == name) {
+            Some(idx) => {
+                self.themes[idx] = theme;
+                self.active = idx;
+            }
+            None => {
+                self.themes.push(theme);
+                self.active = self.themes.len() - 1;
+            }
+        }
+        Ok(name)
+    }
+}
+
+/// WCAG 2.1 relative luminance contrast ratio between two colours (`1.0..=21.0`).
+pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    fn channel(c: u8) -> f32 {
+        let s = c as f32 / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    }
+    fn lum(c: Color32) -> f32 {
+        0.2126 * channel(c.r()) + 0.7152 * channel(c.g()) + 0.0722 * channel(c.b())
+    }
+    let l1 = lum(a);
+    let l2 = lum(b);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
 }
 
 fn slug(name: &str) -> String {
@@ -1372,6 +1436,45 @@ accent = "#ff0000"
             .find(|t| t.name == "Custom")
             .expect("loaded");
         assert_eq!(custom.palette.accent, Color::rgb(0x12, 0x34, 0x56));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builtins_meet_wcag_aa_contrast_and_schema_export_import() {
+        for t in builtin_themes() {
+            assert_eq!(t.schema_version, 1, "{} schema_version", t.name);
+            let chat_cr = contrast_ratio(t.palette.text.0, t.palette.bg_chat.0);
+            let panel_cr = contrast_ratio(t.palette.text.0, t.palette.bg_panel.0);
+            assert!(
+                chat_cr >= 4.5,
+                "{} text/bg_chat contrast {:.2} < 4.5",
+                t.name,
+                chat_cr
+            );
+            assert!(
+                panel_cr >= 4.5,
+                "{} text/bg_panel contrast {:.2} < 4.5",
+                t.name,
+                panel_cr
+            );
+        }
+
+        // Legacy TOML without schema_version still parses cleanly and gets v1 default.
+        let legacy = Theme::from_toml("name = \"Legacy\"\ndark = true\n").unwrap();
+        assert_eq!(legacy.schema_version, 1);
+
+        // Export -> import roundtrip.
+        let dir = std::env::temp_dir().join(format!("nexus-exp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let export_path = dir.join("exported.toml");
+        let mut src_theme = builtin_themes()[0].clone();
+        src_theme.name = "ExportedTest".into();
+        src_theme.export_to_path(&export_path).unwrap();
+
+        let mut mgr = ThemeManager::new(dir.join("themes"));
+        let imported = mgr.import_from_path(&export_path).unwrap();
+        assert_eq!(imported, "ExportedTest");
+        assert_eq!(mgr.active_theme().name, "ExportedTest");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

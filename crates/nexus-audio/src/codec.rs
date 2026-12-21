@@ -12,6 +12,11 @@ pub trait AudioCodec: Send {
     fn encode(&mut self, pcm: &[f32]) -> Result<Vec<u8>>;
     /// One Opus packet -> mono f32 PCM at 48 kHz, appended to `out`.
     fn decode(&mut self, packet: &[u8], out: &mut Vec<f32>) -> Result<()>;
+    /// Conceal one missing 20 ms frame (PLC), appended to `out`.
+    fn decode_lost(&mut self, out: &mut Vec<f32>) -> Result<()> {
+        out.resize(out.len() + FRAME_SAMPLES, 0.0);
+        Ok(())
+    }
 }
 
 #[inline]
@@ -61,30 +66,38 @@ impl AudioCodec for PcmCodec {
 #[cfg(feature = "opus")]
 pub mod opus_backend {
     use super::*;
-    use audiopus::{coder, Application, Channels, SampleRate};
+    use opus1::{Application, Bitrate, Channels, InbandFec, OpusDecoder, OpusEncoder, SampleRate};
+    use std::num::NonZeroU32;
 
     pub struct OpusCodec {
-        encoder: coder::Encoder,
-        decoder: coder::Decoder,
-        scratch: Vec<i16>,
+        encoder: Box<OpusEncoder>,
+        decoder: Box<OpusDecoder>,
+        decode_buf: Vec<f32>,
         packet: Vec<u8>,
     }
 
     impl OpusCodec {
-        pub fn new(bitrate_kbps: i32) -> Result<Self> {
-            let mut encoder =
-                coder::Encoder::new(SampleRate::Hz48000, Channels::Mono, Application::Voip)
-                    .map_err(|e| AudioError::Codec(format!("opus encoder: {e}")))?;
-            encoder
-                .set_bitrate(audiopus::Bitrate::BitsPerSecond(bitrate_kbps * 1000))
-                .map_err(|e| AudioError::Codec(format!("opus bitrate: {e}")))?;
-            let _ = encoder.set_inband_fec(true);
-            let decoder = coder::Decoder::new(SampleRate::Hz48000, Channels::Mono)
-                .map_err(|e| AudioError::Codec(format!("opus decoder: {e}")))?;
+        pub fn new(bitrate_kbps: u32) -> Result<Self> {
+            let mut encoder = Box::new(
+                OpusEncoder::new(SampleRate::Hz48000, Channels::Mono, Application::Voip)
+                    .map_err(|e| AudioError::Codec(format!("opus encoder: {e}")))?,
+            );
+            let bps = bitrate_kbps.saturating_mul(1000).clamp(6_000, 510_000);
+            if let Some(nz) = NonZeroU32::new(bps) {
+                encoder.set_bitrate(Bitrate::BitsPerSecond(nz));
+            }
+            encoder.set_inband_fec(InbandFec::On);
+            let _ = encoder.set_packet_loss_perc(10);
+            encoder.set_dtx(true);
+
+            let decoder = Box::new(
+                OpusDecoder::new(SampleRate::Hz48000, Channels::Mono)
+                    .map_err(|e| AudioError::Codec(format!("opus decoder: {e}")))?,
+            );
             Ok(OpusCodec {
                 encoder,
                 decoder,
-                scratch: vec![0; FRAME_SAMPLES],
+                decode_buf: vec![0.0; FRAME_SAMPLES * 2],
                 packet: vec![0; 1500],
             })
         }
@@ -96,29 +109,32 @@ pub mod opus_backend {
         }
 
         fn encode(&mut self, pcm: &[f32]) -> Result<Vec<u8>> {
-            if self.scratch.len() < pcm.len() {
-                self.scratch.resize(pcm.len(), 0);
-            }
-            for (dst, src) in self.scratch.iter_mut().zip(pcm.iter()) {
-                *dst = (src.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-            }
             let len = self
                 .encoder
-                .encode(&self.scratch[..pcm.len()], &mut self.packet)
+                .encode(pcm, pcm.len(), &mut self.packet)
                 .map_err(|e| AudioError::Codec(format!("opus encode: {e}")))?;
             Ok(self.packet[..len].to_vec())
         }
 
         fn decode(&mut self, packet: &[u8], out: &mut Vec<f32>) -> Result<()> {
+            let max_frames = self.decode_buf.len().max(FRAME_SAMPLES);
+            if self.decode_buf.len() < max_frames {
+                self.decode_buf.resize(max_frames, 0.0);
+            }
             let len = self
                 .decoder
-                .decode(Some(packet), &mut self.scratch, false)
+                .decode(packet, FRAME_SAMPLES, &mut self.decode_buf)
                 .map_err(|e| AudioError::Codec(format!("opus decode: {e}")))?;
-            out.extend(
-                self.scratch[..len]
-                    .iter()
-                    .map(|s| *s as f32 / i16::MAX as f32),
-            );
+            out.extend_from_slice(&self.decode_buf[..len]);
+            Ok(())
+        }
+
+        fn decode_lost(&mut self, out: &mut Vec<f32>) -> Result<()> {
+            let len = self
+                .decoder
+                .decode(&[], FRAME_SAMPLES, &mut self.decode_buf)
+                .map_err(|e| AudioError::Codec(format!("opus plc: {e}")))?;
+            out.extend_from_slice(&self.decode_buf[..len]);
             Ok(())
         }
     }
@@ -134,4 +150,50 @@ pub fn default_codec() -> Box<dyn AudioCodec> {
         }
     }
     Box::new(PcmCodec)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pcm_codec_roundtrip_and_loss() {
+        let mut codec = PcmCodec;
+        let frame: Vec<f32> = (0..FRAME_SAMPLES)
+            .map(|i| 0.3 * (std::f32::consts::TAU * 440.0 * i as f32 / SAMPLE_RATE as f32).sin())
+            .collect();
+        let pkt = codec.encode(&frame).unwrap();
+        let mut out = Vec::new();
+        codec.decode(&pkt, &mut out).unwrap();
+        assert_eq!(out.len(), FRAME_SAMPLES);
+        codec.decode_lost(&mut out).unwrap();
+        assert_eq!(out.len(), FRAME_SAMPLES * 2);
+    }
+
+    #[cfg(feature = "opus")]
+    #[test]
+    fn opus_codec_roundtrip_and_plc() {
+        let mut codec = opus_backend::OpusCodec::new(64).expect("opus init");
+        assert_eq!(codec.name(), "opus");
+        let tone: Vec<f32> = (0..FRAME_SAMPLES)
+            .map(|i| 0.4 * (std::f32::consts::TAU * 440.0 * i as f32 / SAMPLE_RATE as f32).sin())
+            .collect();
+        let mut decoded = Vec::new();
+        // Warm up encoder across several 20 ms frames so VoIP analysis settles.
+        for _ in 0..4 {
+            let pkt = codec.encode(&tone).expect("opus encode");
+            assert!(!pkt.is_empty());
+            decoded.clear();
+            codec.decode(&pkt, &mut decoded).expect("opus decode");
+            assert_eq!(decoded.len(), FRAME_SAMPLES);
+        }
+        let rms = (decoded.iter().map(|s| s * s).sum::<f32>() / decoded.len() as f32).sqrt();
+        assert!(
+            rms > 0.05,
+            "expected audible decoded Opus tone, rms = {rms}"
+        );
+        decoded.clear();
+        codec.decode_lost(&mut decoded).expect("opus plc");
+        assert_eq!(decoded.len(), FRAME_SAMPLES);
+    }
 }

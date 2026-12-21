@@ -94,7 +94,11 @@ impl ChannelKind {
     pub fn is_text_like(self) -> bool {
         matches!(
             self,
-            ChannelKind::Text | ChannelKind::News | ChannelKind::Dm | ChannelKind::Group
+            ChannelKind::Text
+                | ChannelKind::News
+                | ChannelKind::Dm
+                | ChannelKind::Group
+                | ChannelKind::Thread
         )
     }
 
@@ -137,6 +141,10 @@ pub struct Channel {
     pub recipients: Vec<User>,
     #[serde(default)]
     pub last_message_id: Option<Id>,
+    #[serde(default)]
+    pub permission_overwrites: Vec<PermissionOverwrite>,
+    #[serde(default)]
+    pub thread_metadata: Option<ThreadMetadata>,
 }
 
 impl Channel {
@@ -158,6 +166,194 @@ impl Channel {
                 .join(", ")
         }
     }
+}
+
+pub mod permissions {
+    pub const ADMINISTRATOR: u64 = 1 << 3;
+    pub const MANAGE_CHANNELS: u64 = 1 << 4;
+    pub const VIEW_CHANNEL: u64 = 1 << 10;
+    pub const SEND_MESSAGES: u64 = 1 << 11;
+    pub const MANAGE_MESSAGES: u64 = 1 << 13;
+    pub const EMBED_LINKS: u64 = 1 << 14;
+    pub const ATTACH_FILES: u64 = 1 << 15;
+    pub const READ_MESSAGE_HISTORY: u64 = 1 << 16;
+    pub const CONNECT: u64 = 1 << 20;
+    pub const SPEAK: u64 = 1 << 21;
+    pub const CREATE_PUBLIC_THREADS: u64 = 1 << 35;
+    pub const SEND_MESSAGES_IN_THREADS: u64 = 1 << 38;
+    pub const ALL: u64 = u64::MAX;
+}
+
+fn deserialize_bitfield<'de, D>(deserializer: D) -> std::result::Result<u64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Bits {
+        Num(u64),
+        Str(String),
+    }
+    match Option::<Bits>::deserialize(deserializer)? {
+        Some(Bits::Num(n)) => Ok(n),
+        Some(Bits::Str(s)) => s.parse::<u64>().map_err(serde::de::Error::custom),
+        None => Ok(0),
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct Role {
+    pub id: Id,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub color: u32,
+    #[serde(default)]
+    pub hoist: bool,
+    #[serde(default)]
+    pub position: i32,
+    #[serde(default, deserialize_with = "deserialize_bitfield")]
+    pub permissions: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct PermissionOverwrite {
+    pub id: Id,
+    /// 0 = role, 1 = member.
+    #[serde(rename = "type", default)]
+    pub kind: u8,
+    #[serde(default, deserialize_with = "deserialize_bitfield")]
+    pub allow: u64,
+    #[serde(default, deserialize_with = "deserialize_bitfield")]
+    pub deny: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct ThreadMetadata {
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub auto_archive_duration: Option<u32>,
+}
+
+/// Relationship types returned by Discord `/users/@me/relationships`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelationshipKind {
+    Friend,
+    Blocked,
+    IncomingPending,
+    OutgoingPending,
+    Other(u8),
+}
+
+impl RelationshipKind {
+    pub fn from_code(code: u8) -> Self {
+        match code {
+            1 => RelationshipKind::Friend,
+            2 => RelationshipKind::Blocked,
+            3 => RelationshipKind::IncomingPending,
+            4 => RelationshipKind::OutgoingPending,
+            other => RelationshipKind::Other(other),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct Relationship {
+    pub id: Id,
+    #[serde(rename = "type", default)]
+    pub kind_code: u8,
+    #[serde(default)]
+    pub nickname: Option<String>,
+    #[serde(default)]
+    pub user: Option<User>,
+}
+
+impl Relationship {
+    pub fn kind(&self) -> RelationshipKind {
+        RelationshipKind::from_code(self.kind_code)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct Invite {
+    pub code: String,
+    #[serde(default)]
+    pub guild: Option<Guild>,
+    #[serde(default)]
+    pub channel: Option<Channel>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GuildMembersChunk {
+    pub guild_id: Id,
+    pub members: Vec<GuildMember>,
+    pub presences: Vec<PresenceUpdate>,
+}
+
+/// Compute effective Discord permissions for `user_id` inside `channel` following
+/// the standard overwrite hierarchy: owner/admin -> @everyone + roles ->
+/// @everyone overwrite -> combined role overwrites -> member overwrite.
+pub fn compute_channel_permissions(
+    guild: &Guild,
+    channel: &Channel,
+    user_id: Id,
+    member_roles: &[Id],
+) -> u64 {
+    if guild.owner_id == Some(user_id) {
+        return permissions::ALL;
+    }
+
+    let mut base = guild
+        .roles
+        .iter()
+        .find(|r| r.id == guild.id)
+        .map(|r| r.permissions)
+        .unwrap_or(0);
+
+    for role_id in member_roles {
+        if let Some(role) = guild.roles.iter().find(|r| r.id == *role_id) {
+            base |= role.permissions;
+        }
+    }
+
+    if base & permissions::ADMINISTRATOR != 0 {
+        return permissions::ALL;
+    }
+
+    let mut perms = base;
+    if let Some(ow) = channel
+        .permission_overwrites
+        .iter()
+        .find(|ow| ow.id == guild.id)
+    {
+        perms &= !ow.deny;
+        perms |= ow.allow;
+    }
+
+    let mut role_allow = 0u64;
+    let mut role_deny = 0u64;
+    for ow in &channel.permission_overwrites {
+        if ow.kind == 0 && ow.id != guild.id && member_roles.contains(&ow.id) {
+            role_allow |= ow.allow;
+            role_deny |= ow.deny;
+        }
+    }
+    perms &= !role_deny;
+    perms |= role_allow;
+
+    if let Some(ow) = channel
+        .permission_overwrites
+        .iter()
+        .find(|ow| ow.kind == 1 && ow.id == user_id)
+    {
+        perms &= !ow.deny;
+        perms |= ow.allow;
+    }
+
+    perms
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, Default)]
@@ -220,6 +416,10 @@ pub struct Guild {
     pub owner_id: Option<Id>,
     #[serde(default)]
     pub channels: Vec<Channel>,
+    #[serde(default)]
+    pub threads: Vec<Channel>,
+    #[serde(default)]
+    pub roles: Vec<Role>,
     #[serde(default)]
     pub members: Vec<GuildMember>,
     #[serde(default)]
@@ -388,7 +588,11 @@ pub struct ReadyData {
     pub resume_gateway_url: Option<String>,
     pub user: User,
     #[serde(default)]
-    pub guilds: Vec<UnavailableGuild>,
+    pub guilds: Vec<Guild>,
+    #[serde(default)]
+    pub private_channels: Vec<Channel>,
+    #[serde(default)]
+    pub relationships: Vec<Relationship>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -438,6 +642,8 @@ pub struct VoiceState {
 pub struct VoiceServerUpdate {
     #[serde(default)]
     pub guild_id: Option<Id>,
+    #[serde(default)]
+    pub channel_id: Option<Id>,
     pub token: String,
     #[serde(default)]
     pub endpoint: Option<String>,
@@ -449,9 +655,33 @@ pub enum Event {
     Ready(ReadyData),
     GuildCreate(Guild),
     GuildDelete(Id),
+    GuildMembersChunk(GuildMembersChunk),
+    GuildRoleCreate {
+        guild_id: Id,
+        role: Role,
+    },
+    GuildRoleUpdate {
+        guild_id: Id,
+        role: Role,
+    },
+    GuildRoleDelete {
+        guild_id: Id,
+        role_id: Id,
+    },
     ChannelCreate(Channel),
     ChannelUpdate(Channel),
     ChannelDelete(Id),
+    ThreadCreate(Channel),
+    ThreadUpdate(Channel),
+    ThreadDelete {
+        id: Id,
+        guild_id: Option<Id>,
+        parent_id: Option<Id>,
+    },
+    RelationshipAdd(Relationship),
+    RelationshipRemove {
+        id: Id,
+    },
     MessageCreate(Message),
     MessageUpdate(PartialMessage),
     MessageDelete {
@@ -516,4 +746,137 @@ pub mod intents {
         | DIRECT_MESSAGE_REACTIONS
         | MESSAGE_CONTENT
         | GUILD_VOICE_STATES;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_channel_permissions_respects_discord_hierarchy() {
+        let guild_id = Id(100);
+        let owner_id = Id(1);
+        let user_id = Id(2);
+        let mod_role = Id(10);
+        let muted_role = Id(11);
+        let admin_role = Id(12);
+
+        let guild = Guild {
+            id: guild_id,
+            owner_id: Some(owner_id),
+            roles: vec![
+                Role {
+                    id: guild_id,
+                    name: "@everyone".into(),
+                    permissions: permissions::VIEW_CHANNEL | permissions::SEND_MESSAGES,
+                    ..Default::default()
+                },
+                Role {
+                    id: mod_role,
+                    name: "Mod".into(),
+                    permissions: permissions::MANAGE_MESSAGES,
+                    ..Default::default()
+                },
+                Role {
+                    id: muted_role,
+                    name: "Muted".into(),
+                    permissions: 0,
+                    ..Default::default()
+                },
+                Role {
+                    id: admin_role,
+                    name: "Admin".into(),
+                    permissions: permissions::ADMINISTRATOR,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let channel = Channel {
+            id: Id(200),
+            guild_id: Some(guild_id),
+            permission_overwrites: vec![
+                // @everyone denied SEND_MESSAGES
+                PermissionOverwrite {
+                    id: guild_id,
+                    kind: 0,
+                    allow: 0,
+                    deny: permissions::SEND_MESSAGES,
+                },
+                // Muted role explicitly denies SEND_MESSAGES
+                PermissionOverwrite {
+                    id: muted_role,
+                    kind: 0,
+                    allow: 0,
+                    deny: permissions::SEND_MESSAGES,
+                },
+                // Mod role allows SEND_MESSAGES (role allow overrides role deny)
+                PermissionOverwrite {
+                    id: mod_role,
+                    kind: 0,
+                    allow: permissions::SEND_MESSAGES,
+                    deny: 0,
+                },
+                // Member overwrite denies SEND_MESSAGES (highest priority)
+                PermissionOverwrite {
+                    id: user_id,
+                    kind: 1,
+                    allow: 0,
+                    deny: permissions::SEND_MESSAGES,
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Owner always has ALL permissions.
+        assert_eq!(
+            compute_channel_permissions(&guild, &channel, owner_id, &[]),
+            permissions::ALL
+        );
+        // Admin role always has ALL permissions.
+        assert_eq!(
+            compute_channel_permissions(&guild, &channel, user_id, &[admin_role]),
+            permissions::ALL
+        );
+        // Regular member denied by @everyone overwrite.
+        let regular = compute_channel_permissions(&guild, &channel, Id(99), &[]);
+        assert_ne!(regular & permissions::VIEW_CHANNEL, 0);
+        assert_eq!(regular & permissions::SEND_MESSAGES, 0);
+        // Mod + Muted role (different user without member deny) gets role allow overriding role deny.
+        let mod_user =
+            compute_channel_permissions(&guild, &channel, Id(50), &[muted_role, mod_role]);
+        assert_ne!(mod_user & permissions::SEND_MESSAGES, 0);
+        assert_ne!(mod_user & permissions::MANAGE_MESSAGES, 0);
+        // Explicit member overwrite overrides Mod role allow.
+        let denied_user =
+            compute_channel_permissions(&guild, &channel, user_id, &[muted_role, mod_role]);
+        assert_eq!(denied_user & permissions::SEND_MESSAGES, 0);
+    }
+
+    #[test]
+    fn ready_data_deserializes_both_bot_stubs_and_full_user_payloads() {
+        let bot_json = r#"{
+            "session_id": "s1",
+            "user": {"id": "1", "username": "bot", "bot": true},
+            "guilds": [{"id": "10", "unavailable": true}]
+        }"#;
+        let bot_ready: ReadyData = serde_json::from_str(bot_json).unwrap();
+        assert_eq!(bot_ready.guilds.len(), 1);
+        assert!(bot_ready.guilds[0].unavailable);
+
+        let user_json = r#"{
+            "session_id": "s2",
+            "user": {"id": "2", "username": "alice"},
+            "guilds": [{"id": "20", "name": "Dev", "roles": [{"id": "20", "permissions": "3072"}]}],
+            "private_channels": [{"id": "30", "type": 1, "recipients": []}],
+            "relationships": [{"id": "40", "type": 1}]
+        }"#;
+        let user_ready: ReadyData = serde_json::from_str(user_json).unwrap();
+        assert_eq!(user_ready.guilds[0].name, "Dev");
+        assert_eq!(user_ready.guilds[0].roles[0].permissions, 3072);
+        assert_eq!(user_ready.private_channels.len(), 1);
+        assert_eq!(user_ready.relationships.len(), 1);
+        assert_eq!(user_ready.relationships[0].kind(), RelationshipKind::Friend);
+    }
 }

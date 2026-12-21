@@ -48,6 +48,14 @@ struct Cli {
     #[arg(long)]
     selftest: bool,
 
+    /// Export a named theme to a standalone TOML file and exit.
+    #[arg(long, num_args = 2, value_names = ["NAME", "FILE"])]
+    theme_export: Option<Vec<String>>,
+
+    /// Import a theme TOML file into the theme directory and exit.
+    #[arg(long, value_name = "FILE")]
+    theme_import: Option<std::path::PathBuf>,
+
     /// Log filter, e.g. `info`, `nexus=debug`.
     #[arg(long, default_value = "warn,nexus=info")]
     log: String,
@@ -101,6 +109,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::env::set_var("NEXUS_THEME_DIR", dir);
     }
     nexus_ui::theme::ensure_config_dir();
+
+    if let Some(args) = &cli.theme_export {
+        let name = &args[0];
+        let dest = std::path::Path::new(&args[1]);
+        let mut mgr = nexus_ui::theme::ThemeManager::new(nexus_ui::theme::theme_dir());
+        let Some(idx) = mgr
+            .themes
+            .iter()
+            .position(|t| t.name.eq_ignore_ascii_case(name))
+        else {
+            return Err(format!("theme {name:?} not found").into());
+        };
+        mgr.active = idx;
+        mgr.active_theme().export_to_path(dest)?;
+        println!(
+            "exported theme {:?} to {}",
+            mgr.active_theme().name,
+            dest.display()
+        );
+        return Ok(());
+    }
+    if let Some(src) = &cli.theme_import {
+        let mut mgr = nexus_ui::theme::ThemeManager::new(nexus_ui::theme::theme_dir());
+        let name = mgr.import_from_path(src)?;
+        println!("imported theme {name:?} into {}", mgr.dir.display());
+        return Ok(());
+    }
 
     if cli.selftest {
         return run_selftest();
@@ -250,6 +285,40 @@ fn run_selftest() -> Result<(), Box<dyn std::error::Error>> {
     println!(
         "estimated noise floor: {:.1} dBFS",
         avg(&speech, |s| s.noise_db)
+    );
+
+    // --- codec roundtrip & latency benchmark ------------------------
+    let mut codec = nexus_audio::codec::default_codec();
+    let mut samples_ms = Vec::with_capacity(50);
+    let mut decoded = Vec::with_capacity(960);
+    let tone: Vec<f32> = (0..960)
+        .map(|i| 0.35 * (std::f32::consts::TAU * 440.0 * i as f32 / 48_000.0).sin())
+        .collect();
+    for _ in 0..50 {
+        let t0 = std::time::Instant::now();
+        let packet = codec.encode(&tone)?;
+        decoded.clear();
+        codec.decode(&packet, &mut decoded)?;
+        samples_ms.push(t0.elapsed().as_secs_f32() * 1000.0);
+    }
+    samples_ms.sort_by(|a, b| a.total_cmp(b));
+    let p95 = samples_ms[(samples_ms.len() * 95 / 100).min(samples_ms.len() - 1)];
+    println!(
+        "codec = {}  (50-frame roundtrip p95: {:.2} ms)",
+        codec.name(),
+        p95
+    );
+
+    // --- DAVE E2EE session init check -------------------------------
+    let dave = nexus_core::voice::DaveContext::new(1001, 2002, 1);
+    println!(
+        "dave = v{} {}",
+        dave.protocol_version(),
+        if dave.protocol_version() > 0 {
+            "ready"
+        } else {
+            "unavailable"
+        }
     );
 
     // --- devices ----------------------------------------------------

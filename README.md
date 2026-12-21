@@ -2,7 +2,7 @@
 
 # Nexus
 
-Native Rust Discord client on `egui` with a Discord-accurate UI, real-time STFT DSP voice pipeline, and hot-reloading TOML themes. No WebView, no Electron.
+Native Rust Discord client on `egui` with a Discord-accurate UI, real-time STFT DSP voice pipeline, pure-Rust Opus, DAVE v1 E2EE voice, and hot-reloading TOML themes. No WebView, no Electron.
 
 **English** &middot; [Русский](README.ru.md)
 
@@ -14,7 +14,7 @@ Native Rust Discord client on `egui` with a Discord-accurate UI, real-time STFT 
 [![Stars](https://img.shields.io/github/stars/asakue/nexus-discord-client?style=flat-square&labelColor=18181b&color=3f3f46)](https://github.com/asakue/nexus-discord-client/stargazers)
 [![License](https://img.shields.io/github/license/asakue/nexus-discord-client?style=flat-square&labelColor=18181b&color=3f3f46)](LICENSE)
 
-[Download Windows EXE (24.6 MB)](https://github.com/asakue/nexus-discord-client/releases/download/v0.1.1/nexus-v0.1.1-windows-x86_64.exe) &nbsp;&middot;&nbsp; [Portable ZIP (9.6 MB)](https://github.com/asakue/nexus-discord-client/releases/download/v0.1.1/nexus-v0.1.1-windows-x86_64.zip) &nbsp;&middot;&nbsp; [All Releases](https://github.com/asakue/nexus-discord-client/releases/latest)
+[Latest Release (Windows x86_64)](https://github.com/asakue/nexus-discord-client/releases/latest) &nbsp;&middot;&nbsp; [All Releases](https://github.com/asakue/nexus-discord-client/releases)
 
 <br />
 
@@ -28,15 +28,15 @@ Native Rust Discord client on `egui` with a Discord-accurate UI, real-time STFT 
 
 ## Overview
 
-Every colour, radius, spacing, font size, and visual effect in Nexus is a theme token stored in plain TOML files that hot-reload while the client is running. The voice stack runs a custom DSP chain (STFT noise suppression, noise gate, AGC, 3-band EQ, limiter) over RTP/XSalsa20-Poly1305 and XChaCha20-Poly1305 transport.
+Every colour, radius, spacing, font size, and visual effect in Nexus is a theme token stored in plain TOML files that hot-reload while the client is running. The voice stack runs a custom DSP chain (STFT noise suppression, noise gate, AGC, 3-band EQ, limiter) with pure-Rust Opus (`opus1`) and MLS-based DAVE v1 E2EE (`davey`) over Voice Gateway v8 and XChaCha20/XSalsa20-Poly1305 RTP transport.
 
 ```text
 crates/
-  nexus-core/   Discord REST v10, gateway v10, voice signalling v4, data model
-  nexus-audio/  capture -> DSP -> codec -> RTP, and RTP -> jitter -> codec -> speakers
-  nexus-ui/     theme engine, chat rendering, settings, theme studio, eframe app
+  nexus-core/   Discord REST v10, gateway v10, voice signalling v8 + DAVE v1, data model
+  nexus-audio/  capture -> DSP -> Opus/PCM codec -> DAVE -> RTP, and reverse
+  nexus-ui/     theme engine, chat rendering, friends, settings, theme studio, eframe app
 src/
-  main.rs       CLI, window startup, headless self-test
+  main.rs       CLI, window startup, theme export/import, headless self-test
   net.rs        tokio networking worker bridged to the UI via channels
 ```
 
@@ -46,24 +46,20 @@ src/
 
 ### Prebuilt Releases (Windows x86_64)
 
-| Package | File | Size |
-| :--- | :--- | :--- |
-| Executable | [nexus-v0.1.1-windows-x86_64.exe](https://github.com/asakue/nexus-discord-client/releases/download/v0.1.1/nexus-v0.1.1-windows-x86_64.exe) | 24.6 MB |
-| Portable archive | [nexus-v0.1.1-windows-x86_64.zip](https://github.com/asakue/nexus-discord-client/releases/download/v0.1.1/nexus-v0.1.1-windows-x86_64.zip) | 9.6 MB |
-| Checksums | [SHA256SUMS-v0.1.1.txt](https://github.com/asakue/nexus-discord-client/releases/download/v0.1.1/SHA256SUMS-v0.1.1.txt) | 198 B |
+Download `nexus-vX.Y.Z-windows-x86_64.exe`, `nexus-vX.Y.Z-windows-x86_64.zip`, and `SHA256SUMS-vX.Y.Z.txt` from [GitHub Releases](https://github.com/asakue/nexus-discord-client/releases/latest).
 
 ### Build from Source
 
-Requires Rust 1.80+ and a C linker (MSVC on Windows). Audio uses CPAL/WASAPI with no extra system libraries.
+Requires Rust 1.98+ (MSVC linker on Windows). Audio uses CPAL/WASAPI and pure-Rust Opus (`opus1`), so no extra system libraries are needed.
 
 ```bash
 cargo build --release
 ./target/release/nexus            # GUI
-./target/release/nexus --selftest # headless audio pipeline check
+./target/release/nexus --selftest # headless audio + Opus + DAVE self-test
 ```
 
 ```text
-nexus [--token <TOKEN>] [--qr] [--theme <NAME>] [--theme-dir <DIR>] [--config-dir <DIR>] [--log <FILTER>] [--selftest]
+nexus [--token <TOKEN>] [--qr] [--browser] [--theme <NAME>] [--theme-dir <DIR>] [--theme-export <NAME> <FILE>] [--theme-import <FILE>] [--config-dir <DIR>] [--log <FILTER>] [--selftest]
 ```
 
 Tokens can also be passed via `DISCORD_TOKEN` to avoid shell history.
@@ -91,31 +87,32 @@ cargo run -p nexus-core --example login_probe
 ## Architecture & Features
 
 ### Discord Protocol (`crates/nexus-core`)
-- REST v10 client with per-route rate limiting (`X-RateLimit-*` buckets, global 429 backoff, `X-Super-Properties`).
-- Gateway v10 with Hello/Identify/Resume, jittered heartbeat, zombie detection, exponential reconnect, presence updates, and op 4 voice state.
-- Voice signalling v4 (Identify, Ready, UDP IP discovery, Select Protocol, Session Description) with persistent heartbeating.
+- REST v10 client with per-route rate limiting (`X-RateLimit-*` buckets, global 429 backoff, `X-Super-Properties`, 429 hit telemetry).
+- Gateway v10 with Hello/Identify/Resume, jittered heartbeat, zombie detection, exponential reconnect, presence updates, op 4 voice state (guild & DM calls), lazy member list (`op 14` / `GUILD_MEMBER_LIST_UPDATE` / `op 8` chunks), roles, threads, and relationships.
+- Voice signalling v8 (Identify, Ready, UDP IP discovery, Select Protocol, Session Description, `seq_ack`, RTT ping) with persistent heartbeating and MLS-based **DAVE v1 E2EE** (`davey`, automatic passthrough on `protocol_version = 0`).
 - RTP with audio-level extension and `normal`, `lite`, `suffix`, plus `aead_xchacha20_poly1305_rtpsize` encryption modes.
 
 ### Audio DSP Pipeline (`crates/nexus-audio`)
+- Pure-Rust **Opus** codec (`opus1`, RFC 6716) enabled by default with in-band FEC, DTX, and PLC — zero system `libopus` required. Disable default features to use the PCM fallback codec.
 - CPAL capture (`f32`/`i16`/`u16`, any channel count, mono downmix) and windowed-sinc polyphase resampling (`44.1`/`48`/`96 kHz` -> `48 kHz` -> device rate).
-- **STFT spectral noise suppression**: 10 ms window (480-point, sqrt-Hann, overlap-add), minimum-statistics noise floor over 1 s, SNR smoothing, Wiener gain with over-subtraction and asymmetric smoothing. Measured on synthetic noise: ~10.4 dB suppression with < 1 dB speech loss.
+- **STFT spectral noise suppression**: 10 ms window (480-point, sqrt-Hann, overlap-add), minimum-statistics noise floor over 1 s, SNR smoothing, Wiener gain with over-subtraction and asymmetric smoothing.
 - Noise gate with hysteresis, hold, and separate attack/release.
 - Speech-gated AGC followed by an instant-attack peak limiter.
 - 3-band EQ, high-pass filter, and optional 50/60 Hz hum notch with live magnitude-response curve.
-- Adaptive VAD and wrap-safe jitter buffer running on a dedicated audio thread alongside a `tokio::select!` networking worker (no busy-polling).
+- Adaptive VAD and wrap-safe jitter buffer running on a dedicated audio thread (4 MB stack) alongside a `tokio::select!` networking worker (no busy-polling).
 
 ### UI & Customisation (`crates/nexus-ui`)
-- Discord-proportioned layout: 72 px server rail, 240 px channel sidebar, 48 px header, 240 px member list, 52 px user panel, and custom 28 px Windows title bar.
+- Discord-proportioned layout: 72 px server rail (with mention badges), 240 px channel sidebar (with indented threads), 48 px header, 240 px member list (role colors & hoist sorting), 52 px user panel (live E2EE & RTT indicator), and custom 28 px Windows title bar.
 - Stroked 24x24 vector icon set rendered directly by the painter (no emoji fonts).
 - Worker-thread media loader validated against Discord CDN hosts (no auth headers), LRU-bounded in memory (256 textures) and on disk (`%TEMP%\nexus-avatars`, 100 MiB / 400 files), with click-to-zoom lightbox.
-- Settings dialog (`Ctrl+,`) with a live **NEXUS** theme studio (color pickers, metric sliders, element toggles, DSP meters).
-- Markdown-lite rendering, replies, reactions, embeds, pinned messages, channel search (`Ctrl+F`), quick switcher (`Ctrl+K`), edit/delete, multiline composer (`Shift+Enter`), status selector, and uploads up to 25 MiB.
+- Settings dialog (`Ctrl+,`) with editable display name, taskbar flash / beep notification toggles, telemetry (codec, DAVE state, ping, packet loss, 429 hits, texture cache count), and the live **NEXUS** theme studio with export/import.
+- Friends screen (Online, All, Pending, Blocked, Add), DM creation & DM voice calls, server create / join-by-invite / leave, channel & thread creation, pin/unpin messages, permission-gated composer, user profile popout, channel & server search (`Ctrl+F` + `Enter`), quick switcher (`Ctrl+K`), edit/delete, reactions, replies, embeds, multiline composer (`Shift+Enter`), status selector, and uploads up to 25 MiB (`+`, drag-and-drop, or `Ctrl+V` clipboard image paste on Windows).
 
 ---
 
 ## TOML Themes
 
-Eight built-in themes ship on first run: `Discord Dark`, `Discord Light`, `Midnight`, `Graphite`, `Terminal`, `Glacier`, `Sakura`, and `Amber`.
+Eight built-in themes ship on first run: `Discord Dark`, `Discord Light`, `Midnight`, `Graphite`, `Terminal`, `Glacier`, `Sakura`, and `Amber` (all verified for WCAG AA contrast and `schema_version = 1`).
 
 ```text
 Windows   %APPDATA%\Nexus\themes
@@ -123,9 +120,17 @@ Linux     $XDG_CONFIG_HOME/Nexus/themes (or ~/.config/Nexus/themes)
 Override  --theme-dir <DIR> or $NEXUS_THEME_DIR
 ```
 
+Export or import themes from the UI or CLI:
+
+```bash
+nexus --theme-export "Discord Dark" my-theme.toml
+nexus --theme-import my-theme.toml
+```
+
 Saving a file hot-reloads it within two seconds. See [examples/theme-ultraviolet.toml](examples/theme-ultraviolet.toml) for a full example.
 
 ```toml
+schema_version = 1
 name = "Ultraviolet"
 dark = true
 
@@ -152,19 +157,18 @@ transparency = 0.12
 ```bash
 cargo run -- --selftest
 cargo test --workspace --lib --bins
+cargo test -p nexus-ui --test challenger_probes
 ```
 
-The workspace includes **44 unit tests** covering the DSP chain, resampler, RTP crypto, jitter buffer, theme parser, message formatting, auth response shapes, and an RSA-OAEP QR round trip.
+The workspace includes **130 unit tests** (`nexus`: 6, `nexus-audio`: 45, `nexus-core`: 44, `nexus-ui`: 35) plus **7 probe tests** in `nexus-ui/tests/challenger_probes.rs` covering the DSP chain, resampler, pure-Rust Opus roundtrip/PLC, DAVE v1 framing & MLS session setup, RTP crypto, jitter buffer, permissions/roles, gateway payloads, REST helpers, theme schema/contrast/export-import, message formatting, auth response shapes, and UI state invariants.
 
 ---
 
-## Limitations
+## Limitations & Notes
 
-- **Opus** is gated behind `--features nexus-audio/opus` and requires system `libopus`. Without it, the pipeline runs with a PCM test codec.
-- **DAVE / MLS voice E2EE** is not yet implemented; servers enforcing DAVE may reject voice connections.
 - **Unofficial client**: using user tokens violates Discord's Terms of Service and carries account risk. Bot tokens (`Bot <token>`) work for REST/gateway paths.
 - **Token storage**: encrypted with Windows DPAPI (`CryptProtectData`) on Windows; `0600` file permissions on Unix.
-- **Roadmap**: threads, forums, and DM creation UI are not yet wired. See [docs/ROADMAP.md](docs/ROADMAP.md).
+- **Voice**: pure-Rust Opus (`opus1`) and DAVE v1 E2EE (`davey` + OpenMLS) are enabled by default; non-E2EE (`protocol_version = 0`) channels fall back to passthrough automatically.
 - Captchas are never automated or bypassed; use QR or browser CDP sign-in instead.
 
 ---
@@ -174,9 +178,10 @@ The workspace includes **44 unit tests** covering the DSP chain, resampler, RTP 
 | Shortcut | Action |
 | :--- | :--- |
 | `Enter` / `Shift+Enter` | Send message / insert newline |
-| `Ctrl+F` | Search channel messages |
+| `Ctrl+V` | Paste clipboard image (Windows) |
+| `Ctrl+F` | Search channel or server messages (`Enter` for server search) |
 | `Ctrl+K` | Quick channel switcher |
-| `Ctrl+,` / `Esc` | Open / close settings |
+| `Ctrl+,` / `Esc` | Open / close settings or active overlay |
 | `Ctrl+Shift+M` | Toggle mute |
 | `Ctrl+Shift+D` | Toggle deafen |
 

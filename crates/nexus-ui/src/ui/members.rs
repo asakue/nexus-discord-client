@@ -3,20 +3,24 @@
 use crate::theme::Theme;
 use crate::ui::{self, Icon};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Ui, Vec2};
+use nexus_core::Id;
 
 const ROW_HEIGHT: f32 = 42.0;
 
 #[derive(Clone)]
 pub struct Member {
+    pub user_id: Id,
     pub name: String,
+    pub handle: String,
     pub color: Color32,
     pub avatar: Option<String>,
     pub status: ui::Status,
     pub bot: bool,
     pub is_me: bool,
+    pub roles: Vec<(String, Color32)>,
 }
 
-fn draw_member_row(ui: &mut Ui, theme: &Theme, member: &Member) {
+fn draw_member_row(ui: &mut Ui, theme: &Theme, member: &Member) -> bool {
     let m = &theme.metrics;
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_HEIGHT), Sense::click());
@@ -106,14 +110,17 @@ fn draw_member_row(ui: &mut Ui, theme: &Theme, member: &Member) {
             );
         }
     }
+    let clicked = response.clicked();
     if hovered {
         response.on_hover_ui(|ui| {
             ui.label(&member.name);
             ui.label(member.status.label());
         });
     }
+    clicked
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_culled_section<'a, I>(
     ui: &mut Ui,
     theme: &Theme,
@@ -122,6 +129,7 @@ fn draw_culled_section<'a, I>(
     count: usize,
     iter: I,
     drawn: &mut usize,
+    clicked_user: &mut Option<Id>,
 ) where
     I: Iterator<Item = &'a Member>,
 {
@@ -145,7 +153,9 @@ fn draw_culled_section<'a, I>(
     ui.skip_ahead_auto_ids(first);
     if last > first {
         for member in iter.skip(first).take(last - first) {
-            draw_member_row(ui, theme, member);
+            if draw_member_row(ui, theme, member) {
+                *clicked_user = Some(member.user_id);
+            }
             *drawn += 1;
         }
     }
@@ -155,13 +165,19 @@ fn draw_culled_section<'a, I>(
     ui.skip_ahead_auto_ids(count - last);
 }
 
-fn members_inner(ui: &mut Ui, theme: &Theme, list: &[Member], group_by_status: bool) -> usize {
+fn members_inner(
+    ui: &mut Ui,
+    theme: &Theme,
+    list: &[Member],
+    group_by_status: bool,
+) -> (usize, Option<Id>) {
     let m = &theme.metrics;
     let full = ui.available_rect_before_wrap();
     ui.painter()
         .rect_filled(full, CornerRadius::ZERO, theme.palette.bg_sidebar.0);
 
     let mut drawn = 0usize;
+    let mut clicked_user = None;
     ui.vertical(|ui| {
         ui.add_space(16.0);
         egui::ScrollArea::vertical()
@@ -189,6 +205,7 @@ fn members_inner(ui: &mut Ui, theme: &Theme, list: &[Member], group_by_status: b
                         list.len(),
                         list.iter(),
                         &mut drawn,
+                        &mut clicked_user,
                     );
                 } else {
                     let online_count = list
@@ -215,6 +232,7 @@ fn members_inner(ui: &mut Ui, theme: &Theme, list: &[Member], group_by_status: b
                             online_count,
                             list.iter().filter(|m| m.status != ui::Status::Offline),
                             &mut drawn,
+                            &mut clicked_user,
                         );
                         ui.add_space(12.0);
                     }
@@ -237,18 +255,19 @@ fn members_inner(ui: &mut Ui, theme: &Theme, list: &[Member], group_by_status: b
                             offline_count,
                             list.iter().filter(|m| m.status == ui::Status::Offline),
                             &mut drawn,
+                            &mut clicked_user,
                         );
                     }
                 }
                 ui.add_space(8.0);
             });
     });
-    drawn
+    (drawn, clicked_user)
 }
 
-/// Draw the member column.
-pub fn members(ui: &mut Ui, theme: &Theme, list: &[Member], group_by_status: bool) {
-    members_inner(ui, theme, list, group_by_status);
+/// Draw the member column. Returns the clicked member's user ID, if any.
+pub fn members(ui: &mut Ui, theme: &Theme, list: &[Member], group_by_status: bool) -> Option<Id> {
+    members_inner(ui, theme, list, group_by_status).1
 }
 
 /// Placeholder used while no channel is open.
@@ -275,7 +294,9 @@ mod tests {
     fn sample_members(count: usize) -> Vec<Member> {
         (0..count)
             .map(|i| Member {
+                user_id: Id(i as u64 + 1),
                 name: format!("User {i}"),
+                handle: format!("user{i}"),
                 color: Color32::LIGHT_BLUE,
                 avatar: None,
                 status: if i % 3 == 0 {
@@ -285,6 +306,7 @@ mod tests {
                 },
                 bot: i % 5 == 0,
                 is_me: i == 0,
+                roles: Vec::new(),
             })
             .collect()
     }
@@ -302,7 +324,7 @@ mod tests {
 
         let mut drawn_grouped = 0usize;
         let mut output = ctx.run_ui(raw_input.clone(), |ui| {
-            drawn_grouped = members_inner(ui, &theme, &list, true);
+            drawn_grouped = members_inner(ui, &theme, &list, true).0;
         });
         output.textures_delta.clear();
         assert!(
@@ -313,7 +335,7 @@ mod tests {
 
         let mut drawn_flat = 0usize;
         let mut output_flat = ctx.run_ui(raw_input, |ui| {
-            drawn_flat = members_inner(ui, &theme, &list, false);
+            drawn_flat = members_inner(ui, &theme, &list, false).0;
         });
         output_flat.textures_delta.clear();
         assert!(

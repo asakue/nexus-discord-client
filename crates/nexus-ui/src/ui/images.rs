@@ -420,6 +420,15 @@ pub fn is_failed(url: &str) -> bool {
         .contains(url)
 }
 
+/// Number of decoded textures currently resident in memory.
+pub fn cached_count() -> usize {
+    cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .textures
+        .len()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

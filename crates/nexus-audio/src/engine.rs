@@ -10,10 +10,10 @@ use crate::playback::{self, Player};
 use crate::rtp::VoiceCrypto;
 use crate::transport::{TransportStats, VoiceTransport};
 use crate::{AudioError, Result};
-use nexus_core::voice::{VoiceEncryptionMode, VoiceSession};
+use nexus_core::voice::{DaveContext, VoiceEncryptionMode, VoiceSession};
 use parking_lot::Mutex;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::Arc;
 use std::thread::JoinHandle;
@@ -71,6 +71,7 @@ impl Receiver {
         key: [u8; 32],
         mode: VoiceEncryptionMode,
         own_ssrc: u32,
+        dave: Option<Arc<std::sync::Mutex<DaveContext>>>,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -115,13 +116,27 @@ impl Receiver {
                             }
                             match crypto.decrypt(&buf[..len]) {
                                 Ok(payload) => {
+                                    let decrypted = match &dave {
+                                        Some(ctx) => {
+                                            let Some(plain) = ctx
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner())
+                                                .decrypt_opus(header.ssrc, &payload)
+                                            else {
+                                                err_counter.fetch_add(1, Ordering::Relaxed);
+                                                continue;
+                                            };
+                                            plain
+                                        }
+                                        None => payload,
+                                    };
                                     counter.fetch_add(1, Ordering::Relaxed);
                                     if tx
                                         .send((
                                             header.ssrc,
                                             header.sequence,
                                             header.timestamp,
-                                            payload,
+                                            decrypted,
                                         ))
                                         .is_err()
                                     {
@@ -208,6 +223,8 @@ pub struct AudioEngine {
     codec: Box<dyn AudioCodec>,
     sender: Option<VoiceTransport>,
     receiver: Option<Receiver>,
+    dave: Option<Arc<std::sync::Mutex<DaveContext>>>,
+    ping_ms: Option<Arc<AtomicU32>>,
     speakers: HashMap<u32, SpeakerStream>,
     archived_jitter: JitterStats,
     fifo: Vec<f32>,
@@ -236,6 +253,8 @@ impl AudioEngine {
             player: None,
             sender: None,
             receiver: None,
+            dave: None,
+            ping_ms: None,
             speakers: HashMap::new(),
             archived_jitter: JitterStats::default(),
             fifo: Vec::with_capacity(FRAME_SAMPLES * 4),
@@ -374,9 +393,19 @@ impl AudioEngine {
         let own_ssrc = session.ssrc;
         let key = session.secret_key;
         let mode = session.mode;
+        let dave = session.dave.clone();
+        let ping_ms = session.ping_ms.clone();
         let socket = session.socket.as_ref().try_clone()?;
         self.sender = Some(VoiceTransport::new(session, self.config.audio_level_ext)?);
-        self.receiver = Some(Receiver::spawn(socket, key, mode, own_ssrc));
+        self.receiver = Some(Receiver::spawn(
+            socket,
+            key,
+            mode,
+            own_ssrc,
+            Some(dave.clone()),
+        ));
+        self.dave = Some(dave);
+        self.ping_ms = Some(ping_ms);
         self.speakers.clear();
         self.archived_jitter = JitterStats::default();
         info!(ssrc = own_ssrc, "voice transport attached");
@@ -386,8 +415,31 @@ impl AudioEngine {
     pub fn disconnect_voice(&mut self) {
         self.sender = None;
         self.receiver = None;
+        self.dave = None;
+        self.ping_ms = None;
         self.speakers.clear();
         self.fifo.clear();
+    }
+
+    pub fn voice_ping_ms(&self) -> u32 {
+        self.ping_ms
+            .as_ref()
+            .map(|p| p.load(Ordering::Relaxed))
+            .unwrap_or(0)
+    }
+
+    pub fn dave_info(&self) -> (bool, u16, Option<String>) {
+        match &self.dave {
+            Some(ctx) => {
+                let guard = ctx.lock().unwrap_or_else(|e| e.into_inner());
+                (
+                    guard.is_e2ee_active(),
+                    guard.protocol_version(),
+                    guard.privacy_code(),
+                )
+            }
+            None => (false, 0, None),
+        }
     }
 
     pub fn in_voice(&self) -> bool {
@@ -504,10 +556,18 @@ impl AudioEngine {
             if gate_open {
                 match self.codec.encode(&self.frame_scratch) {
                     Ok(packet) => {
+                        let wire_packet = match &self.dave {
+                            Some(ctx) => ctx
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .encrypt_opus(&packet),
+                            None => packet,
+                        };
                         if let Some(sender) = &mut self.sender {
                             let level =
                                 ((stats.input_db.clamp(-80.0, 0.0) + 80.0) / 80.0 * 127.0) as u8;
-                            if let Err(e) = sender.send(&packet, FRAME_SAMPLES as u32, Some(level))
+                            if let Err(e) =
+                                sender.send(&wire_packet, FRAME_SAMPLES as u32, Some(level))
                             {
                                 warn!(%e, "failed to send a voice frame");
                             } else {
@@ -713,7 +773,7 @@ mod tests {
             42,
             SpeakerStream {
                 jitter,
-                codec: codec::default_codec(),
+                codec: Box::new(codec::PcmCodec),
                 last_active: Instant::now(),
             },
         );
@@ -746,6 +806,7 @@ mod tests {
             key,
             VoiceEncryptionMode::Xsalsa20Poly1305,
             9999,
+            None,
         ));
 
         let mut sender_crypto = VoiceCrypto::new(&key, CryptoMode::Normal);

@@ -2,12 +2,15 @@
 
 use crate::error::{Error, Result};
 use crate::ids::Id;
-use crate::models::{Attachment, Channel, Guild, GuildMember, Message, UploadFile, User};
+use crate::models::{
+    Attachment, Channel, Guild, GuildMember, Invite, Message, Relationship, UploadFile, User,
+};
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
@@ -66,6 +69,7 @@ struct LimiterState {
 #[derive(Default)]
 pub struct RateLimiter {
     state: Mutex<LimiterState>,
+    hits_429: AtomicU64,
 }
 
 impl RateLimiter {
@@ -238,6 +242,7 @@ impl RateLimiter {
     }
 
     fn handle_429(&self, key: &str, retry_after: Duration, global: bool) {
+        self.hits_429.fetch_add(1, Ordering::Relaxed);
         let mut state = self.state();
         let now = Instant::now();
         let clamped = retry_after.min(Duration::from_secs_f64(MAX_RATE_LIMIT_SECS));
@@ -374,6 +379,10 @@ impl Rest {
     /// The raw token without any auth prefix, as the gateway wants it.
     pub fn token(&self) -> &str {
         &self.token
+    }
+
+    pub fn rate_limit_hits(&self) -> u64 {
+        self.limiter.hits_429.load(Ordering::Relaxed)
     }
 
     async fn send<T: DeserializeOwned>(&self, method: Method, route: &str) -> Result<T> {
@@ -612,9 +621,206 @@ impl Rest {
     }
 
     pub async fn open_dm(&self, user: Id) -> Result<Channel> {
-        let payload = json!({ "recipient_id": user });
+        let payload = json!({ "recipient_id": user.to_string() });
         self.send_with(Method::POST, "/users/@me/channels", Some(&payload), None)
             .await
+    }
+
+    pub async fn pin_message(&self, channel: Id, message: Id) -> Result<()> {
+        let _: Value = self
+            .send(Method::PUT, &format!("/channels/{channel}/pins/{message}"))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn unpin_message(&self, channel: Id, message: Id) -> Result<()> {
+        let _: Value = self
+            .send(
+                Method::DELETE,
+                &format!("/channels/{channel}/pins/{message}"),
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn create_channel(
+        &self,
+        guild: Id,
+        name: &str,
+        kind: u8,
+        parent_id: Option<Id>,
+    ) -> Result<Channel> {
+        let mut payload = json!({ "name": name, "type": kind });
+        if let Some(pid) = parent_id {
+            payload["parent_id"] = json!(pid.to_string());
+        }
+        self.send_with(
+            Method::POST,
+            &format!("/guilds/{guild}/channels"),
+            Some(&payload),
+            None,
+        )
+        .await
+    }
+
+    pub async fn create_invite(&self, channel: Id) -> Result<Invite> {
+        let payload = json!({ "max_age": 86400, "max_uses": 0, "unique": false });
+        self.send_with(
+            Method::POST,
+            &format!("/channels/{channel}/invites"),
+            Some(&payload),
+            None,
+        )
+        .await
+    }
+
+    pub async fn accept_invite(&self, code_or_url: &str) -> Result<Invite> {
+        let code = normalize_invite_code(code_or_url);
+        if code.is_empty() {
+            return Err(Error::Other("empty invite code".into()));
+        }
+        self.send_with(
+            Method::POST,
+            &format!("/invites/{code}"),
+            Some(&json!({})),
+            None,
+        )
+        .await
+    }
+
+    pub async fn create_guild(&self, name: &str) -> Result<Guild> {
+        self.send_with(
+            Method::POST,
+            "/guilds",
+            Some(&json!({ "name": name })),
+            None,
+        )
+        .await
+    }
+
+    pub async fn leave_guild(&self, guild: Id) -> Result<()> {
+        let _: Value = self
+            .send(Method::DELETE, &format!("/users/@me/guilds/{guild}"))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn relationships(&self) -> Result<Vec<Relationship>> {
+        self.send(Method::GET, "/users/@me/relationships").await
+    }
+
+    pub async fn send_friend_request(&self, username: &str) -> Result<()> {
+        let trimmed = username.trim();
+        let payload = if let Some((name, discrim)) = trimmed.split_once('#') {
+            json!({
+                "username": name,
+                "discriminator": discrim.parse::<u16>().unwrap_or(0)
+            })
+        } else {
+            json!({ "username": trimmed })
+        };
+        let _: Value = self
+            .send_with(
+                Method::POST,
+                "/users/@me/relationships",
+                Some(&payload),
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn accept_friend_request(&self, user: Id) -> Result<()> {
+        let _: Value = self
+            .send_with(
+                Method::PUT,
+                &format!("/users/@me/relationships/{user}"),
+                Some(&json!({})),
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn remove_relationship(&self, user: Id) -> Result<()> {
+        let _: Value = self
+            .send(Method::DELETE, &format!("/users/@me/relationships/{user}"))
+            .await?;
+        Ok(())
+    }
+
+    pub async fn search_guild_messages(
+        &self,
+        guild: Id,
+        channel: Option<Id>,
+        query: &str,
+    ) -> Result<Vec<Message>> {
+        let encoded = encode_query(query);
+        let route = match channel {
+            Some(ch) => {
+                format!("/guilds/{guild}/messages/search?content={encoded}&channel_id={ch}")
+            }
+            None => format!("/guilds/{guild}/messages/search?content={encoded}"),
+        };
+        let v: Value = self.send(Method::GET, &route).await?;
+        Ok(extract_search_messages(&v))
+    }
+
+    pub async fn search_channel_messages(&self, channel: Id, query: &str) -> Result<Vec<Message>> {
+        let encoded = encode_query(query);
+        let route = format!("/channels/{channel}/messages/search?content={encoded}");
+        let v: Value = self.send(Method::GET, &route).await?;
+        Ok(extract_search_messages(&v))
+    }
+
+    pub async fn create_thread_from_message(
+        &self,
+        channel: Id,
+        message: Id,
+        name: &str,
+    ) -> Result<Channel> {
+        let payload = json!({ "name": name, "auto_archive_duration": 1440 });
+        self.send_with(
+            Method::POST,
+            &format!("/channels/{channel}/messages/{message}/threads"),
+            Some(&payload),
+            None,
+        )
+        .await
+    }
+
+    pub async fn ack_message(&self, channel: Id, message: Id) -> Result<()> {
+        let _: Value = self
+            .send_with(
+                Method::POST,
+                &format!("/channels/{channel}/messages/{message}/ack"),
+                Some(&json!({ "token": Value::Null })),
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn ring_dm_call(&self, channel: Id) -> Result<()> {
+        let _: Value = self
+            .send_with(
+                Method::POST,
+                &format!("/channels/{channel}/call/ring"),
+                Some(&json!({ "recipients": Value::Null })),
+                None,
+            )
+            .await?;
+        Ok(())
+    }
+
+    pub async fn edit_profile(&self, global_name: &str) -> Result<User> {
+        self.send_with(
+            Method::PATCH,
+            "/users/@me",
+            Some(&json!({ "global_name": global_name })),
+            None,
+        )
+        .await
     }
 
     /// Download an attachment from an allowed Discord CDN host without sending auth headers.
@@ -661,6 +867,43 @@ fn encode_emoji(emoji: &str) -> String {
             out.push('%');
             out.push(HEX[(b >> 4) as usize] as char);
             out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+pub fn encode_query(input: &str) -> String {
+    encode_emoji(input)
+}
+
+/// Normalize invite links like `https://discord.gg/rust-lang?event=1` to `rust-lang`.
+pub fn normalize_invite_code(input: &str) -> String {
+    let trimmed = input.trim();
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let trimmed_slash = without_query.trim_end_matches('/');
+    trimmed_slash
+        .rsplit('/')
+        .next()
+        .unwrap_or(trimmed_slash)
+        .trim()
+        .to_string()
+}
+
+fn extract_search_messages(value: &Value) -> Vec<Message> {
+    let mut out = Vec::new();
+    if let Some(groups) = value.get("messages").and_then(|v| v.as_array()) {
+        for group in groups {
+            if let Some(arr) = group.as_array() {
+                if let Some(hit) = arr
+                    .iter()
+                    .find(|m| m.get("hit").and_then(|h| h.as_bool()).unwrap_or(false))
+                    .or_else(|| arr.first())
+                {
+                    if let Ok(msg) = serde_json::from_value::<Message>(hit.clone()) {
+                        out.push(msg);
+                    }
+                }
+            }
         }
     }
     out
@@ -903,5 +1146,22 @@ mod tests {
 
         limiter.handle_429(key, Duration::from_secs(100_000), false);
         limiter.handle_429(key, Duration::from_secs(100_000), true);
+        assert_eq!(limiter.hits_429.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn normalizes_invite_codes_and_encodes_search_queries() {
+        assert_eq!(normalize_invite_code("abc123"), "abc123");
+        assert_eq!(normalize_invite_code("https://discord.gg/rust"), "rust");
+        assert_eq!(
+            normalize_invite_code("https://discord.com/invite/nexus-rs/?utm=1"),
+            "nexus-rs"
+        );
+        assert_eq!(normalize_invite_code("discord.gg/abc/"), "abc");
+        assert_eq!(encode_query("hello world"), "hello%20world");
+        assert_eq!(
+            encode_query("привет"),
+            "%D0%BF%D1%80%D0%B8%D0%B2%D0%B5%D1%82"
+        );
     }
 }
