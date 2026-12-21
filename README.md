@@ -14,7 +14,7 @@ Native Rust Discord client on `egui` with a Discord-accurate UI, real-time STFT 
 [![Stars](https://img.shields.io/github/stars/asakue/nexus-discord-client?style=flat-square&labelColor=18181b&color=3f3f46)](https://github.com/asakue/nexus-discord-client/stargazers)
 [![License](https://img.shields.io/github/license/asakue/nexus-discord-client?style=flat-square&labelColor=18181b&color=3f3f46)](LICENSE)
 
-[Latest Release (Windows x86_64)](https://github.com/asakue/nexus-discord-client/releases/latest) &nbsp;&middot;&nbsp; [All Releases](https://github.com/asakue/nexus-discord-client/releases)
+[Download Windows EXE (28.3 MB)](https://github.com/asakue/nexus-discord-client/releases/download/v0.2.0/nexus-v0.2.0-windows-x86_64.exe) &nbsp;&middot;&nbsp; [Portable ZIP (11.5 MB)](https://github.com/asakue/nexus-discord-client/releases/download/v0.2.0/nexus-v0.2.0-windows-x86_64.zip) &nbsp;&middot;&nbsp; [All Releases](https://github.com/asakue/nexus-discord-client/releases/latest)
 
 <br />
 
@@ -46,7 +46,11 @@ src/
 
 ### Prebuilt Releases (Windows x86_64)
 
-Download `nexus-vX.Y.Z-windows-x86_64.exe`, `nexus-vX.Y.Z-windows-x86_64.zip`, and `SHA256SUMS-vX.Y.Z.txt` from [GitHub Releases](https://github.com/asakue/nexus-discord-client/releases/latest).
+| Package | File | Size |
+| :--- | :--- | :--- |
+| Executable | [nexus-v0.2.0-windows-x86_64.exe](https://github.com/asakue/nexus-discord-client/releases/download/v0.2.0/nexus-v0.2.0-windows-x86_64.exe) | 28.3 MB |
+| Portable archive | [nexus-v0.2.0-windows-x86_64.zip](https://github.com/asakue/nexus-discord-client/releases/download/v0.2.0/nexus-v0.2.0-windows-x86_64.zip) | 11.5 MB |
+| Checksums | [SHA256SUMS-v0.2.0.txt](https://github.com/asakue/nexus-discord-client/releases/download/v0.2.0/SHA256SUMS-v0.2.0.txt) | 198 B |
 
 ### Build from Source
 
