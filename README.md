@@ -42,6 +42,23 @@ src/
 
 ---
 
+## Nexus vs Discord Desktop
+
+| Metric | Nexus v0.2.0 (`egui` / Rust) | Discord Desktop (Electron) |
+| :--- | :--- | :--- |
+| **Disk footprint** | **28.3 MB** (`1` binary; `11.5 MB` ZIP) | **480.1 MB** (`1,617` files, ~17× larger) |
+| **Processes** | **1** native process (`29` threads idle) | ~5–7 processes (main, renderer, GPU, utility) |
+| **Time to first window** | **0.46–0.79 s** (`464 ms` warm / `788 ms` cold) | ~3–8 s (updater + Electron + JS bundle) |
+| **Idle CPU (5 s window)** | **0.62%** of 1 core (`31.2 ms` / `5,008 ms`) | ~1–4% of 1 core |
+| **Idle RAM (WS / Private)** | **389 MB** / **336 MB** (incl. `wgpu` buffers) | ~450–900+ MB (combined) |
+| **Voice & DSP** | Pure-Rust Opus (`opus1`, p95 `1.21 ms`), STFT (`10.4 dB`, `+0.9 dB` speech), DAVE v1 (`davey`) | C++/WebRTC Opus, Krisp, DAVE E2EE |
+| **Media cache limits** | Hard LRU (`256` RAM textures; `100 MiB` / `400` disk files) | Chromium-managed cache |
+| **Theming** | Plain TOML, hot-reload `< 2 s`, WCAG AA, export/import (free) | Built-in themes (custom themes require Nitro) |
+
+<sub>**Methodology:** measured on Windows 11, 12th Gen Intel Core i3-1215U, Intel UHD Graphics. Nexus runtime values (`nexus.exe` v0.2.0 on the login screen) and Discord Desktop disk size (`app-1.0.9273` in `%LOCALAPPDATA%\Discord`) were measured directly on the same machine; Discord runtime entries marked `~` reflect typical multi-process Electron ranges because Discord Desktop was not running during the check. Nexus RAM is reported for the entire single process and includes in-process `wgpu` graphics driver/shader memory on Intel UHD.</sub>
+
+---
+
 ## Installation
 
 ### Prebuilt Releases (Windows x86_64)
